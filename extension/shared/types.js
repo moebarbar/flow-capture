@@ -100,7 +100,7 @@ export const DEFAULT_SCREENSHOT_OPTIONS = {
 // (any attacker subdomain would match). Keep in sync with capture-agent.js and
 // service-worker.js.
 export const TRUSTED_EXACT_ORIGINS = [
-  'https://flow-capture-production.up.railway.app',
+  'https://flow-capture.opynn.com',
   'http://localhost:5000',
   'http://127.0.0.1:5000',
   'http://0.0.0.0:5000'

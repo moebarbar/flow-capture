@@ -39,7 +39,7 @@ icons/
 
 ## Backend & auth
 
-- Default API origin: `https://flow-capture-production.up.railway.app` (see
+- Default API origin: `https://flow-capture.opynn.com` (see
   `DEFAULT_API_ORIGIN` in `background/service-worker.js`; localhost allowed for
   dev). Only these pinned origins are trusted: a page-supplied `apiBaseUrl` is
   validated against the allowlist before the bearer token is ever attached.

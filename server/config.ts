@@ -12,7 +12,7 @@ const envSchema = z.object({
   DATABASE_URL: z.string().min(1, "DATABASE_URL is required (Postgres connection string)"),
   SESSION_SECRET: z.string().min(1, "SESSION_SECRET is required (session cookies + extension token signing)"),
 
-  // Public URL of the deployed app, e.g. https://flow-capture-production.up.railway.app
+  // Public URL of the deployed app, e.g. https://flow-capture.opynn.com
   APP_URL: z.string().url().optional(),
   // Legacy Replit domains list (comma-separated hostnames)
   REPLIT_DOMAINS: z.string().optional(),

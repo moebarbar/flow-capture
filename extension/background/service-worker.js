@@ -11,7 +11,7 @@ import { syncManager, SyncStatus } from './sync-manager.js';
 // trusted API origin. A page-supplied apiBaseUrl was previously trusted
 // verbatim, letting a malicious site exfiltrate the token. Pin the allowlist.
 const TRUSTED_API_ORIGINS = [
-  'https://flow-capture-production.up.railway.app',
+  'https://flow-capture.opynn.com',
   'http://localhost:5000',
   'http://127.0.0.1:5000',
   'http://0.0.0.0:5000'

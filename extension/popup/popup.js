@@ -1,4 +1,4 @@
-const DEFAULT_API_URL = 'https://flow-capture-production.up.railway.app';
+const DEFAULT_API_URL = 'https://flow-capture.opynn.com';
 
 document.addEventListener('DOMContentLoaded', async () => {
   const notRecordingPanel = document.getElementById('not-recording');

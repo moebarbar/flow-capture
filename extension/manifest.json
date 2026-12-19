@@ -39,12 +39,12 @@
   ],
 
   "host_permissions": [
-    "https://flow-capture-production.up.railway.app/*"
+    "https://flow-capture.opynn.com/*"
   ],
 
   "externally_connectable": {
     "matches": [
-      "https://flow-capture-production.up.railway.app/*",
+      "https://flow-capture.opynn.com/*",
       "http://localhost:*/*",
       "http://127.0.0.1:*/*"
     ]

@@ -333,34 +333,35 @@ chrome.commands.onCommand.addListener(async (command) => {
 
 chrome.tabs.onActivated.addListener(async (activeInfo) => {
   if (machine.state.status !== CaptureStates.CAPTURING && machine.state.status !== CaptureStates.PAUSED) return;
-  
+
   const tabId = activeInfo.tabId;
   const previousActiveTabId = machine.state.activeTabId;
-  
+
   machine.state.activeTabId = tabId;
-  
+
+  // RECORDING SCOPE (Product plan Phase 3): capture ONLY in tabs that were
+  // explicitly started or opened from a recorded tab. Switching to an
+  // unrelated tab must never pull it into the recording — that's how stray
+  // steps from other tabs ended up in guides.
   const isAlreadyActive = machine.state.capturedTabs.has(tabId);
   const isPending = machine.state.pendingTabs.has(tabId);
-  
-  if (!isAlreadyActive && !isPending) {
-    try {
-      const tab = await chrome.tabs.get(tabId);
-      if (tab.url && !tab.url.startsWith('chrome://') && !tab.url.startsWith('chrome-extension://')) {
-        const injectResult = await injectContentScripts(tabId);
-        if (injectResult.success) {
-          machine.addPendingTab(tabId, { url: tab.url, title: tab.title });
-          console.log('[FlowCapture] Injected into new tab, waiting for READY_FOR_CAPTURE:', tabId, tab.url);
-        } else if (!injectResult.skipped) {
-          console.log('[FlowCapture] Tab injection failed:', injectResult.error);
-        }
-      }
-    } catch (e) {
-      console.log('[FlowCapture] Tab injection skipped:', e.message);
-    }
-  } else if (previousActiveTabId !== tabId) {
+
+  if ((isAlreadyActive || isPending) && previousActiveTabId !== tabId) {
     console.log('[FlowCapture] Switched to', isPending ? 'pending' : 'captured', 'tab:', tabId);
     machine.broadcastStateUpdate();
   }
+});
+
+// Follow tabs OPENED FROM a recorded tab (target=_blank, window.open): they are
+// part of the user's flow. The onUpdated 'complete' listener injects into them
+// because they're marked pending here. Unrelated new tabs are ignored.
+chrome.tabs.onCreated.addListener((tab) => {
+  if (machine.state.status !== CaptureStates.CAPTURING) return;
+  const openerId = tab.openerTabId;
+  if (!openerId) return;
+  if (!machine.state.capturedTabs.has(openerId) && !machine.state.pendingTabs.has(openerId)) return;
+  machine.addPendingTab(tab.id, { url: tab.pendingUrl || tab.url || '', title: tab.title || '', openedFrom: openerId });
+  console.log('[FlowCapture] Following child tab opened from recorded tab:', tab.id, '←', openerId);
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
@@ -951,6 +952,40 @@ async function stopCapture() {
 
   await broadcastToAllTabs(MessageTypes.STOP_CAPTURE);
 
+  // OPEN THE EDITOR IMMEDIATELY (Product plan Phase 3): the user lands in the
+  // guide while uploads run in the background queue; steps appear as they
+  // save and the editor shows UPLOAD_PROGRESS broadcasts.
+  const requestingAppTabId = machine.state.requestingAppTabId;
+  let editorTabAlreadyThere = false;
+  if (guideId && apiBaseUrl) {
+    const editorUrl = `${apiBaseUrl}/guides/${guideId}/edit`;
+    try {
+      if (requestingAppTabId) {
+        try {
+          const requestingTab = await chrome.tabs.get(requestingAppTabId);
+          editorTabAlreadyThere = (requestingTab.url || '').startsWith(editorUrl);
+          if (editorTabAlreadyThere) {
+            await chrome.tabs.update(requestingAppTabId, { active: true });
+          } else {
+            await chrome.tabs.update(requestingAppTabId, { url: editorUrl, active: true });
+          }
+          if (requestingTab.windowId) {
+            await chrome.windows.update(requestingTab.windowId, { focused: true });
+          }
+          console.log('[FlowCapture] Opened editor in requesting tab:', requestingAppTabId);
+        } catch (e) {
+          console.log('[FlowCapture] Could not use requesting tab, opening new editor tab:', e.message);
+          await chrome.tabs.create({ url: editorUrl, active: true });
+        }
+      } else {
+        await chrome.tabs.create({ url: editorUrl, active: true });
+        console.log('[FlowCapture] Opened new editor tab:', editorUrl);
+      }
+    } catch (e) {
+      console.error('[FlowCapture] Failed to open editor:', e);
+    }
+  }
+
   // BATCH UPLOAD via the durable SyncManager queue: screenshots + steps are
   // enqueued and processed with retry/backoff. Failures are persisted to the
   // offline queue (surviving service-worker restarts) instead of being lost.
@@ -998,58 +1033,23 @@ async function stopCapture() {
   await clearPendingSteps();
   machine.transition(CaptureStates.IDLE);
 
-  // Notify web app about capture completion - only to the requesting app tab (security)
-  // Include the session nonce for cryptographic verification
-  const sessionNonce = machine.state.sessionNonce;
-  const completionPayload = {
-    type: 'FLOWCAPTURE_CAPTURE_COMPLETE',
-    guideId,
-    stepCount: steps.length,
-    sessionNonce
-  };
-  
-  const requestingAppTabId = machine.state.requestingAppTabId;
-
-  // Redirect user to the editor with captured steps
-  if (guideId && apiBaseUrl) {
-    const editorUrl = `${apiBaseUrl}/guides/${guideId}/edit`;
-    
+  // Uploads done: tell the (already-open) editor so the SPA refreshes its
+  // step list. Only meaningful when the tab was already on the editor — a
+  // freshly navigated tab loads the finished steps anyway.
+  if (editorTabAlreadyThere && requestingAppTabId) {
     try {
-      // Send completion message only to the requesting app tab (secure channel)
-      if (requestingAppTabId) {
-        try {
-          const requestingTab = await chrome.tabs.get(requestingAppTabId);
-          if (requestingTab) {
-            const alreadyOnEditor = (requestingTab.url || '').startsWith(editorUrl);
-            if (alreadyOnEditor) {
-              // Editor already open for this guide: focus it and let the SPA
-              // refresh its step list via the completion message.
-              await chrome.tabs.update(requestingAppTabId, { active: true });
-              await chrome.tabs.sendMessage(requestingAppTabId, completionPayload);
-            } else {
-              // Deterministically land the user in the editor — a message alone
-              // is only handled if the editor page happens to be mounted.
-              await chrome.tabs.update(requestingAppTabId, { url: editorUrl, active: true });
-            }
-            if (requestingTab.windowId) {
-              await chrome.windows.update(requestingTab.windowId, { focused: true });
-            }
-            console.log('[FlowCapture] Opened editor in requesting tab:', requestingAppTabId);
-          }
-        } catch (e) {
-          console.log('[FlowCapture] Could not notify requesting tab, opening new editor tab:', e.message);
-          await chrome.tabs.create({ url: editorUrl, active: true });
-        }
-      } else {
-        // No requesting tab stored - fallback to opening a new editor tab
-        await chrome.tabs.create({ url: editorUrl, active: true });
-        console.log('[FlowCapture] Opened new editor tab:', editorUrl);
-      }
+      await chrome.tabs.sendMessage(requestingAppTabId, {
+        type: 'FLOWCAPTURE_CAPTURE_COMPLETE',
+        guideId,
+        stepCount: steps.length,
+        sessionNonce: machine.state.sessionNonce
+      });
     } catch (e) {
-      console.error('[FlowCapture] Failed to redirect to editor:', e);
+      console.log('[FlowCapture] Completion notify skipped:', e.message);
     }
   }
-  
+
+
   const result = {
     success: true,
     stepCount: steps.length,
@@ -1101,15 +1101,24 @@ async function handleStepCaptured(stepData, tabId) {
 
   let screenshotUrl = null;
   const targetTabId = tabId || machine.state.activeTabId;
-  
+
+  // RECORDING SCOPE: reject steps from tabs that aren't part of this recording.
+  // A content script may still be alive in a tab from an earlier session or an
+  // app page — its events must never leak into the guide.
+  if (
+    targetTabId &&
+    !machine.state.capturedTabs.has(targetTabId) &&
+    !machine.state.pendingTabs.has(targetTabId)
+  ) {
+    console.log('[FlowCapture] Step rejected — tab not in recording scope:', targetTabId);
+    return { success: false, error: 'Tab not in recording scope' };
+  }
+
   let tabContext = machine.tabContexts.get(targetTabId);
   if (!tabContext && targetTabId) {
     try {
       const tab = await chrome.tabs.get(targetTabId);
       tabContext = { url: tab.url, title: tab.title };
-      if (!machine.state.capturedTabs.has(targetTabId)) {
-        machine.addCapturedTab(targetTabId, tabContext);
-      }
     } catch (e) {
       tabContext = { url: stepData.url || '', title: '' };
     }

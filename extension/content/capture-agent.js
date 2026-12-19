@@ -912,6 +912,11 @@
   }
 
   function stopCapture() {
+    // A field still being typed in when the user hits Stop must not be lost
+    if (pendingInputField) {
+      commitPendingInput();
+    }
+
     isCapturing = false;
     isPaused = false;
 
@@ -1109,6 +1114,36 @@
     };
   }
 
+  /**
+   * 150ms accent flash around a captured element: confirms the capture and
+   * previews the highlight the reader will see. Drawn AFTER the pointerdown
+   * screenshot, so it never appears in the stored image.
+   */
+  function flashCapturedElement(rect) {
+    if (!rect || !document.body) return;
+    try {
+      const flash = document.createElement('div');
+      flash.setAttribute('data-flowcapture-ui', '1');
+      flash.style.cssText = `
+        position: fixed;
+        left: ${rect.left - 4}px;
+        top: ${rect.top - 4}px;
+        width: ${rect.width + 8}px;
+        height: ${rect.height + 8}px;
+        border: 2px solid #6366f1;
+        border-radius: 6px;
+        box-shadow: 0 0 12px rgba(99, 102, 241, 0.6);
+        pointer-events: none;
+        z-index: 2147483647;
+        opacity: 1;
+        transition: opacity 120ms ease-out;
+      `;
+      document.body.appendChild(flash);
+      setTimeout(() => { flash.style.opacity = '0'; }, 150);
+      setTimeout(() => { flash.remove(); }, 300);
+    } catch (_) { /* cosmetic only */ }
+  }
+
   async function handleClick(event) {
     if (!isCapturing || isPaused) return;
 
@@ -1188,6 +1223,9 @@
     elementMetadata.capturedAt = geometry.capturedAt;
     elementMetadata.action = actionType;
 
+    // Confirm the capture to the user (after the shot, so never in the image)
+    flashCapturedElement(elementMetadata.rect);
+
     const clientStepId = `cs-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
 
     const step = {
@@ -1212,16 +1250,34 @@
     sendToBackground({ type: MessageTypes.STEP_CAPTURED, data: step });
   }
 
-  async function handleInput(event) {
+  // ONE step per field (Product plan Phase 3): typing marks the field dirty;
+  // the step is committed on blur or Enter with the FINAL value — never per
+  // keystroke, never a step for every 1s of typing.
+  let pendingInputField = null; // { element, firstEditAt }
+
+  function handleInput(event) {
     if (!isCapturing || isPaused) return;
 
     const element = event.target;
     if (isOverlayElement(element)) return;
-    if (!['INPUT', 'TEXTAREA', 'SELECT'].includes(element.tagName)) return;
+    // SELECTs commit via their own 'change' handler; text fields commit on blur.
+    if (!['INPUT', 'TEXTAREA'].includes(element.tagName)) return;
 
-    if (element === lastElement && Date.now() - lastCaptureTime < 1000) return;
-    lastElement = element;
-    lastCaptureTime = Date.now();
+    if (pendingInputField && pendingInputField.element !== element) {
+      // Focus moved between fields without a focusout we caught — commit the old one
+      commitPendingInput();
+    }
+    if (!pendingInputField) {
+      pendingInputField = { element, firstEditAt: Date.now() };
+    }
+  }
+
+  async function commitPendingInput() {
+    const pending = pendingInputField;
+    pendingInputField = null;
+    if (!pending) return;
+    const element = pending.element;
+    if (!element || !element.isConnected) return;
 
     const selector = generateSelector(element);
     if (!selector) return;
@@ -1286,6 +1342,11 @@
 
     // Enter on a form element = form submission
     if (key === 'Enter' && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'BUTTON')) {
+      // Commit the in-progress input step FIRST so steps stay in action order
+      if (pendingInputField && pendingInputField.element === target) {
+        await commitPendingInput();
+      }
+
       // Only capture if there's an associated form (prevents capturing every Enter keystroke)
       const form = target.closest('form');
       if (!form && target.tagName !== 'BUTTON') return;
@@ -1691,6 +1752,13 @@
     if (!isCapturing || isPaused) return;
     if (isOverlayElement(event.target)) return;
     const el = event.target;
+
+    // Leaving a dirty text field commits its single input step (final value)
+    if (pendingInputField && pendingInputField.element === el) {
+      commitPendingInput();
+      return;
+    }
+
     if (el !== lastFocusedElement) return;
 
     const role = el.getAttribute('role');
@@ -1789,7 +1857,11 @@
     document.addEventListener('dragstart', handleDragStart, true);
     document.addEventListener('drop', handleDrop, true);
     document.addEventListener('change', (event) => {
-      if (event.target?.tagName === 'SELECT') handleInput(event);
+      if (event.target?.tagName === 'SELECT' && isCapturing && !isPaused && !isOverlayElement(event.target)) {
+        // Dropdowns commit immediately on change (there is no meaningful blur)
+        pendingInputField = { element: event.target, firstEditAt: Date.now() };
+        commitPendingInput();
+      }
       if (event.target?.tagName === 'INPUT' && event.target?.type === 'file') handleFileChange(event);
     }, true);
     document.addEventListener('paste', handlePaste, true);

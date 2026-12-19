@@ -24,7 +24,13 @@ const envSchema = z.object({
   STRIPE_BASE_PRICE_ID: z.string().optional(),
   STRIPE_SEAT_PRICE_ID: z.string().optional(),
 
-  // Object storage (Google Cloud Storage)
+  // Object storage — Cloudflare R2 (S3-compatible) takes precedence when set
+  R2_ACCOUNT_ID: z.string().optional(),
+  R2_ACCESS_KEY_ID: z.string().optional(),
+  R2_SECRET_ACCESS_KEY: z.string().optional(),
+  R2_BUCKET: z.string().optional(),
+  R2_ENDPOINT: z.string().optional(),
+  // Object storage (Google Cloud Storage) — fallback
   GCS_BUCKET: z.string().optional(),
   GCS_SERVICE_ACCOUNT_JSON: z.string().optional(),
   GOOGLE_APPLICATION_CREDENTIALS: z.string().optional(),
@@ -74,13 +80,17 @@ export const features = {
   stripe: !!env.STRIPE_SECRET_KEY,
   stripeWebhooks: !!env.STRIPE_SECRET_KEY && !!env.STRIPE_WEBHOOK_SECRET,
   objectStorage:
-    !!(env.GCS_BUCKET || env.DEFAULT_OBJECT_STORAGE_BUCKET_ID || env.PRIVATE_OBJECT_DIR) &&
-    !!(
-      env.GCS_SERVICE_ACCOUNT_JSON ||
-      env.GOOGLE_APPLICATION_CREDENTIALS_JSON ||
-      env.GOOGLE_APPLICATION_CREDENTIALS ||
-      process.env.REPL_ID
-    ),
+    // Cloudflare R2 (S3-compatible)
+    (!!env.R2_ACCESS_KEY_ID && !!env.R2_SECRET_ACCESS_KEY && !!env.R2_BUCKET &&
+      !!(env.R2_ENDPOINT || env.R2_ACCOUNT_ID)) ||
+    // or Google Cloud Storage
+    (!!(env.GCS_BUCKET || env.DEFAULT_OBJECT_STORAGE_BUCKET_ID || env.PRIVATE_OBJECT_DIR) &&
+      !!(
+        env.GCS_SERVICE_ACCOUNT_JSON ||
+        env.GOOGLE_APPLICATION_CREDENTIALS_JSON ||
+        env.GOOGLE_APPLICATION_CREDENTIALS ||
+        process.env.REPL_ID
+      )),
   anthropic: !!env.ANTHROPIC_API_KEY,
   openai: !!(env.OPENAI_API_KEY || env.AI_INTEGRATIONS_OPENAI_API_KEY),
   email: !!env.SENDGRID_API_KEY,
@@ -94,7 +104,7 @@ export function logFeatureSummary(log: (msg: string) => void) {
       `openai=${flag(features.openai)} email=${flag(features.email)}`,
   );
   if (!features.objectStorage) {
-    log("WARNING: object storage not configured — screenshots fall back to inline data URLs (set GCS_BUCKET + GCS_SERVICE_ACCOUNT_JSON)");
+    log("WARNING: object storage not configured — screenshots fall back to inline data URLs (set R2_* or GCS_* env vars)");
   }
   if (features.stripe && !features.stripeWebhooks) {
     log("WARNING: STRIPE_WEBHOOK_SECRET not set — subscription changes will not sync from Stripe");

@@ -3,7 +3,6 @@ import { isAuthenticated } from "../auth/replitAuth";
 import {
   objectStorageService,
   isObjectStorageConfigured,
-  ObjectNotFoundError,
 } from "./objectStorage";
 
 /**
@@ -51,20 +50,10 @@ export function registerObjectStorageRoutes(app: Express): void {
   });
 
   app.get("/objects/:objectPath(*)", async (req, res) => {
-    try {
-      if (!isObjectStorageConfigured()) {
-        return res.status(404).json({ error: "Object not found" });
-      }
-      const objectFile = await objectStorageService.getObjectEntityFile(
-        req.path
-      );
-      await objectStorageService.downloadObject(objectFile, res, 86400);
-    } catch (error) {
-      if (error instanceof ObjectNotFoundError) {
-        return res.status(404).json({ error: "Object not found" });
-      }
-      console.error("Error serving object:", error);
-      return res.status(500).json({ error: "Failed to serve object" });
+    if (!isObjectStorageConfigured()) {
+      return res.status(404).json({ error: "Object not found" });
     }
+    // serveObject handles both R2 (S3) and GCS, and writes its own error status.
+    await objectStorageService.serveObject(req.path, res, 86400);
   });
 }

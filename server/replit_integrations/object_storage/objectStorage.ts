@@ -8,6 +8,7 @@ import {
   getObjectAclPolicy,
   setObjectAclPolicy,
 } from "./objectAcl";
+import { s3Storage, isS3Configured } from "./s3Storage";
 
 const REPLIT_SIDECAR_ENDPOINT = "http://127.0.0.1:1106";
 
@@ -109,6 +110,8 @@ export function getPrivateKeyPrefix(): string {
 }
 
 export function isObjectStorageConfigured(): boolean {
+  // Cloudflare R2 (S3-compatible) takes precedence when configured.
+  if (isS3Configured()) return true;
   if (storageMode === "unconfigured") return false;
   try {
     getDefaultBucketName();
@@ -263,6 +266,7 @@ export class ObjectStorageService {
    * objectPath is what gets stored in the DB and served via GET /objects/...
    */
   async createUploadTarget(): Promise<{ uploadURL: string; objectPath: string }> {
+    if (isS3Configured()) return s3Storage.createUploadTarget();
     const bucketName = getDefaultBucketName();
     const key = `uploads/${randomUUID()}`;
     const uploadURL = await signObjectURL({
@@ -281,6 +285,7 @@ export class ObjectStorageService {
 
   /** Read an object (by /objects/... path or bare key) into a Buffer. */
   async readObjectBuffer(objectPathOrKey: string): Promise<Buffer> {
+    if (isS3Configured()) return s3Storage.readObjectBuffer(objectPathOrKey);
     const path = objectPathOrKey.startsWith("/objects/")
       ? objectPathOrKey
       : `/objects/${objectPathOrKey.replace(/^\/+/, "")}`;
@@ -296,6 +301,7 @@ export class ObjectStorageService {
     contentType: string,
     metadata?: Record<string, string>
   ): Promise<string> {
+    if (isS3Configured()) return s3Storage.saveObject(key, data, contentType, metadata);
     const bucket = objectStorageClient.bucket(getDefaultBucketName());
     const file = bucket.file(`${getPrivateKeyPrefix()}${key}`);
     await file.save(data, {
@@ -310,6 +316,7 @@ export class ObjectStorageService {
 
   /** Signed read URL for direct access (e.g. audio playback). */
   async getSignedReadUrl(key: string, ttlSec: number): Promise<string> {
+    if (isS3Configured()) return s3Storage.getSignedReadUrl(key, ttlSec);
     return signObjectURL({
       bucketName: getDefaultBucketName(),
       objectName: `${getPrivateKeyPrefix()}${key}`,
@@ -320,12 +327,32 @@ export class ObjectStorageService {
 
   /** Delete an object by key (path without the /objects/ prefix). Best-effort. */
   async deleteObject(key: string): Promise<boolean> {
+    if (isS3Configured()) return s3Storage.deleteObject(key);
     try {
       const bucket = objectStorageClient.bucket(getDefaultBucketName());
       await bucket.file(`${getPrivateKeyPrefix()}${key}`).delete();
       return true;
     } catch {
       return false;
+    }
+  }
+
+  /**
+   * Stream an object to an Express response. Works for both R2 (S3) and GCS,
+   * so callers don't deal with backend-specific file objects.
+   */
+  async serveObject(objectPath: string, res: Response, cacheTtlSec = 86400): Promise<void> {
+    if (isS3Configured()) return s3Storage.serveObject(objectPath, res, cacheTtlSec);
+    try {
+      const file = await this.getObjectEntityFile(objectPath);
+      await this.downloadObject(file, res, cacheTtlSec);
+    } catch (e) {
+      if (e instanceof ObjectNotFoundError) {
+        if (!res.headersSent) res.status(404).json({ error: "Object not found" });
+      } else {
+        console.error("[storage] serve error:", (e as any)?.message);
+        if (!res.headersSent) res.status(500).json({ error: "Failed to serve object" });
+      }
     }
   }
 

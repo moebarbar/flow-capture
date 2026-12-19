@@ -148,6 +148,25 @@
 
   /* ── Injection ─────────────────────────────────────────────────────────── */
 
+  // LAZY (plan: "When the widget may appear"): this script is registered on
+  // <all_urls> but stays inert — no DOM, no stylesheet fetch, no port — until
+  // this tab actually needs the widget (it's part of an active recording, or
+  // the user explicitly toggled it).
+  let injected = false;
+  let injecting = null;
+
+  function ensureInjected() {
+    if (injected) return Promise.resolve();
+    if (!injecting) {
+      injecting = (async () => {
+        await inject();
+        connectPort();
+        injected = true;
+      })();
+    }
+    return injecting;
+  }
+
   async function inject() {
     const existing = document.getElementById(PANEL_HOST_ID);
     if (existing) existing.remove();
@@ -426,7 +445,7 @@
 
   /* ── Background wiring ─────────────────────────────────────────────────── */
 
-  function onStateUpdate(data) {
+  async function onStateUpdate(data) {
     const wasSyncing = state.status === 'SYNCING';
     const wasInScope = state.inScope;
     const prevCount = state.stepCount;
@@ -453,9 +472,17 @@
       lastGuideUrl = `${data.apiBaseUrl}/guides/${data.guideId}/edit`;
     }
 
+    const doneCard = wasSyncing && data.status === 'IDLE' && wasInScope;
+    const shouldShow =
+      inScope && (state.isCapturing || state.isPaused || state.status === 'SYNCING');
+
+    // Stay inert: a tab that isn't part of the recording never builds the UI.
+    if (!injected && !shouldShow && !doneCard) return;
+    await ensureInjected();
+
     // Session finished uploading → success card, ONLY in the tab that was
     // recording (scope data is cleared by the reset, so use the prior flag).
-    if (wasSyncing && data.status === 'IDLE' && wasInScope) {
+    if (doneCard) {
       showDone(prevCount);
       return;
     }
@@ -469,7 +496,7 @@
         onStateUpdate(message.data || {});
         break;
       case 'STEP_ADDED':
-        ripple();
+        if (injected) ripple();
         break;
       case 'UPLOAD_PROGRESS': {
         const d = message.data || {};
@@ -488,7 +515,8 @@
         if (els.progressText) els.progressText.textContent = 'Sign in to FlowCapture to finish saving';
         break;
       case 'TOGGLE_PANEL':
-        setTray(!trayOpen);
+        // Explicit user action — the one case that may build the UI on demand
+        ensureInjected().then(() => setTray(!trayOpen));
         break;
     }
   }
@@ -528,13 +556,13 @@
 
   async function init() {
     if (!document.documentElement) return;
-    await inject();
-    connectPort();
+    // Inert until needed: only a message listener + one state query. The DOM,
+    // stylesheet and port are created lazily by ensureInjected() the moment
+    // this tab is actually part of a recording.
     chrome.runtime.onMessage.addListener((message) => { onRuntimeMessage(message); });
-    // Pull current state (handles injection mid-recording / navigation)
     try {
       const res = await chrome.runtime.sendMessage({ type: 'GET_STATE' });
-      if (res) onStateUpdate(res);
+      if (res) onStateUpdate(res); // handles page navigation mid-recording
     } catch (_) {}
   }
 

@@ -178,6 +178,16 @@ Goal: the widget is the only part of FlowCapture a user sees while they work, so
 
 When a click is captured, draw a 2 px accent rectangle around the element for 150 ms with a soft glow, then fade. It confirms the capture, it previews the highlight the reader will see, and it never appears in the screenshot because the shot is taken on pointerdown, before the flash.
 
+### When the widget may appear
+
+Today the content scripts load on every page (`"matches": ["<all_urls>"]`), the panel shows itself on injection, and `TOGGLE_PANEL` is broadcast to every tab, so the panel reappears on every page load and the X only hides it until the next navigation. The rule going forward:
+
+- The widget renders only when this tab is part of an active recording session, or the user opened it on purpose from the popup or the app’s Start button. Injection alone never shows it.
+- Closing it is remembered: store `widgetDismissed: true` in `chrome.storage.session` keyed by tab id, and keep it hidden on that tab until the next explicit Start.
+- `TOGGLE_PANEL` targets one tab id, never all tabs.
+- Content scripts stay registered on `<all_urls>` so recording can start anywhere, but they must be inert until a session begins: no DOM injected, no listeners attached, no network calls. Inject the widget’s host element lazily on Start.
+- The `flow-capture.opynn.com` app page is the one exception: there the widget may show its idle state, because that page is where recording is started.
+
 ### Popup and first run
 
 - The toolbar popup becomes a 320 px card: signed-in avatar and workspace, a big Start recording button, the last three guides with thumbnails, and Settings. If the user is not signed in, one Sign in button.

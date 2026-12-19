@@ -622,10 +622,15 @@ async function handleMessage(message, sender) {
       machine.state.panelOpen = data?.isOpen ?? true;
       return { success: true };
     
-    case 'TOGGLE_PANEL':
+    case 'TOGGLE_PANEL': {
+      // Per-tab, never broadcast: toggling the widget in one tab must not make
+      // it appear on every open page.
       machine.state.panelOpen = !machine.state.panelOpen;
-      await broadcastToAllTabs('TOGGLE_PANEL');
+      const targetTab = sender?.tab?.id ??
+        (await chrome.tabs.query({ active: true, currentWindow: true }))[0]?.id;
+      if (targetTab) sendToTab(targetTab, 'TOGGLE_PANEL', {});
       return { success: true, isOpen: machine.state.panelOpen };
+    }
     
     case 'GET_AVAILABLE_TABS':
       try {

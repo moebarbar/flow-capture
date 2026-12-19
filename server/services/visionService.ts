@@ -2,7 +2,7 @@ import { anthropic } from "../lib/anthropic";
 import { models } from "../config";
 import { db } from "../db";
 import { steps, guides } from "@shared/schema";
-import { eq, asc } from "drizzle-orm";
+import { eq, asc, sql } from "drizzle-orm";
 import { safeFetch } from "../lib/ssrf";
 import {
   objectStorageService,
@@ -211,17 +211,21 @@ Return ONLY valid JSON — no markdown, no code fences:
       return;
     }
 
+    // ATOMIC jsonb merge — the old `metadata: {...}` overwrote the whole
+    // column, destroying capture geometry (rect/viewport/clickPoint) and the
+    // derived-image keys written concurrently by derivativeService.
+    const visionMeta = {
+      appName: analysis.appName,
+      intent: analysis.intent,
+      isSignificant: analysis.isSignificant,
+      stepType: analysis.stepType,
+      visionAnalyzed: true,
+    };
     await db.update(steps)
       .set({
         title: analysis.title,
         description: analysis.description,
-        metadata: {
-          appName: analysis.appName,
-          intent: analysis.intent,
-          isSignificant: analysis.isSignificant,
-          stepType: analysis.stepType,
-          visionAnalyzed: true,
-        } as any,
+        metadata: sql`COALESCE(${steps.metadata}, '{}'::jsonb) || ${JSON.stringify(visionMeta)}::jsonb`,
       })
       .where(eq(steps.id, stepId));
 

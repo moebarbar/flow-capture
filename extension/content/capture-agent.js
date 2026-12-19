@@ -1049,6 +1049,66 @@
     }
   }
 
+  /**
+   * Geometry stored with every step (Product plan Phase 1): the viewer needs
+   * viewport + scroll + click point + element rect to draw the spotlight,
+   * marker and auto-zoom at render time. All values are CSS pixels.
+   */
+  function getCaptureGeometry(event) {
+    return {
+      viewport: {
+        width: window.innerWidth,
+        height: window.innerHeight,
+        dpr: window.devicePixelRatio || 1
+      },
+      scroll: { x: Math.round(window.scrollX), y: Math.round(window.scrollY) },
+      clickPoint: event && typeof event.clientX === 'number'
+        ? { x: Math.round(event.clientX), y: Math.round(event.clientY) }
+        : null,
+      capturedAt: Date.now()
+    };
+  }
+
+  // Pre-click screenshot: taken on pointerdown, BEFORE the page reacts (menus
+  // close, navigation starts), so the shot shows the state the user acted on.
+  // handleClick consumes it; if the click never follows it simply expires.
+  let pendingShot = null;
+  const PENDING_SHOT_TTL_MS = 3000;
+
+  async function takeCleanScreenshot() {
+    const overlayEl = document.getElementById('flowcapture-overlay');
+    const panelEl = document.getElementById('flowcapture-side-panel-host');
+    let removeMasks = null;
+    try {
+      if (overlayEl) overlayEl.style.visibility = 'hidden';
+      if (panelEl) panelEl.style.visibility = 'hidden';
+      // One frame is enough to repaint without our UI — pointerdown-to-shot
+      // must stay fast so the capture beats any page reaction.
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      removeMasks = maskSensitiveFields();
+      const response = await requestScreenshotWithTimeout(8000);
+      return response?.dataUrl || null;
+    } finally {
+      try { if (removeMasks) removeMasks(); } catch {}
+      if (overlayEl) overlayEl.style.visibility = '';
+      if (panelEl) panelEl.style.visibility = '';
+    }
+  }
+
+  function handlePointerDown(event) {
+    if (!isCapturing || isPaused) return;
+    const element = findInteractableTarget(event.target) || event.target;
+    if (isOverlayElement(element)) return;
+    if (!isInteractable(element)) return;
+
+    pendingShot = {
+      target: element,
+      geometry: getCaptureGeometry(event),
+      takenAt: Date.now(),
+      promise: takeCleanScreenshot().catch(() => null)
+    };
+  }
+
   async function handleClick(event) {
     if (!isCapturing || isPaused) return;
 
@@ -1074,60 +1134,59 @@
     const description = generateStepDescription(element, actionType);
 
     let screenshotDataUrl = null;
+    let geometry = null;
 
-    // Declared outside the try so `finally` can always restore the UI, even if
-    // the screenshot request throws or the service worker is unresponsive.
-    const overlayEl = document.getElementById('flowcapture-overlay');
-    const panelEl = document.getElementById('flowcapture-side-panel-host');
-    let removeMasks = null;
-
-    try {
-      // Hide all FlowCapture UI elements so they don't appear in the screenshot
-      if (overlayEl) overlayEl.style.visibility = 'hidden';
-      if (panelEl) panelEl.style.visibility = 'hidden';
-
-      // Wait two frames for the browser to repaint without the overlay
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-
-      // Re-measure the element's rect NOW — just before the screenshot — so the
-      // crop + click indicator align with what's actually captured. Hiding the
-      // overlay or any post-click layout shift can move the element since the
-      // click-time measurement. Fall back to the original rect if the element
-      // was detached (SPA nav) or is now zero-size/off-screen.
-      if (element.isConnected) {
-        const freshRect = element.getBoundingClientRect();
-        if (freshRect.width > 0 && freshRect.height > 0 &&
-            freshRect.bottom > 0 && freshRect.right > 0 &&
-            freshRect.top < window.innerHeight && freshRect.left < window.innerWidth) {
-          elementMetadata.rect = {
-            top: Math.round(freshRect.top),
-            left: Math.round(freshRect.left),
-            width: Math.round(freshRect.width),
-            height: Math.round(freshRect.height),
-            centerX: Math.round(freshRect.left + freshRect.width / 2),
-            centerY: Math.round(freshRect.top + freshRect.height / 2),
-            devicePixelRatio: window.devicePixelRatio || 1
-          };
+    // Preferred path: consume the screenshot taken on pointerdown — it shows
+    // the page BEFORE it reacted to the click (menu still open, pre-navigation).
+    const shot = pendingShot;
+    pendingShot = null;
+    if (shot && Date.now() - shot.takenAt < PENDING_SHOT_TTL_MS) {
+      try {
+        screenshotDataUrl = await shot.promise;
+      } catch (e) { /* fall through to on-click capture */ }
+      if (screenshotDataUrl) {
+        geometry = shot.geometry;
+        // The pointerdown press point is the true click location
+        if (!geometry.clickPoint && typeof event.clientX === 'number') {
+          geometry.clickPoint = { x: Math.round(event.clientX), y: Math.round(event.clientY) };
         }
       }
-
-      // Mask sensitive fields (passwords, credit cards, etc.) before screenshot
-      removeMasks = maskSensitiveFields();
-
-      // Request the screenshot with a timeout so an unresponsive/terminated
-      // service worker can never hang the click (which would leave the UI hidden).
-      const response = await requestScreenshotWithTimeout(8000);
-      if (response?.dataUrl) {
-        screenshotDataUrl = response.dataUrl;
-      }
-    } catch (e) {
-      console.log('[FlowCapture] Screenshot capture failed:', e);
-    } finally {
-      // Always restore masks + UI, no matter how the capture ended
-      try { if (removeMasks) removeMasks(); } catch {}
-      if (overlayEl) overlayEl.style.visibility = '';
-      if (panelEl) panelEl.style.visibility = '';
     }
+
+    // Fallback: no usable pre-shot (pointerdown missed, SW slow) — capture now.
+    if (!screenshotDataUrl) {
+      geometry = getCaptureGeometry(event);
+      try {
+        // Re-measure the rect just before the fallback shot: post-click layout
+        // shifts can move the element since the click-time measurement.
+        if (element.isConnected) {
+          const freshRect = element.getBoundingClientRect();
+          if (freshRect.width > 0 && freshRect.height > 0 &&
+              freshRect.bottom > 0 && freshRect.right > 0 &&
+              freshRect.top < window.innerHeight && freshRect.left < window.innerWidth) {
+            elementMetadata.rect = {
+              top: Math.round(freshRect.top),
+              left: Math.round(freshRect.left),
+              width: Math.round(freshRect.width),
+              height: Math.round(freshRect.height),
+              centerX: Math.round(freshRect.left + freshRect.width / 2),
+              centerY: Math.round(freshRect.top + freshRect.height / 2),
+              devicePixelRatio: window.devicePixelRatio || 1
+            };
+          }
+        }
+        screenshotDataUrl = await takeCleanScreenshot();
+      } catch (e) {
+        console.log('[FlowCapture] Screenshot capture failed:', e);
+      }
+    }
+
+    // Geometry rides along in metadata; the viewer draws highlight/zoom from it
+    elementMetadata.viewport = geometry.viewport;
+    elementMetadata.scroll = geometry.scroll;
+    elementMetadata.clickPoint = geometry.clickPoint;
+    elementMetadata.capturedAt = geometry.capturedAt;
+    elementMetadata.action = actionType;
 
     const clientStepId = `cs-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
 
@@ -1167,46 +1226,16 @@
     const selector = generateSelector(element);
     if (!selector) return;
 
-    // Capture screenshot for input steps (same as click, but no highlight box for privacy)
+    // Capture a CLEAN screenshot for input steps — no drawn-in focus ring (the
+    // viewer draws the highlight from the stored rect; pixels stay untouched).
     let screenshotDataUrl = null;
     const isPasswordField = element.type === 'password';
 
     if (!isPasswordField) {
-      // Draw a subtle focus ring around the input field in the screenshot
-      let highlightBox = null;
       try {
-        if (document.body) {
-          highlightBox = document.createElement('div');
-          highlightBox.style.cssText = `
-            position: fixed;
-            border: 3px solid #3b82f6;
-            background: rgba(59, 130, 246, 0.1);
-            border-radius: 4px;
-            pointer-events: none;
-            z-index: 2147483646;
-            box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.25);
-            transition: none;
-          `;
-          const rect = element.getBoundingClientRect();
-          highlightBox.style.left = `${rect.left - 4}px`;
-          highlightBox.style.top = `${rect.top - 4}px`;
-          highlightBox.style.width = `${rect.width + 8}px`;
-          highlightBox.style.height = `${rect.height + 8}px`;
-          document.body.appendChild(highlightBox);
-          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-        }
-
-        const removeMasks = maskSensitiveFields();
-        try {
-          const response = await requestScreenshotWithTimeout(8000);
-          if (response?.dataUrl) screenshotDataUrl = response.dataUrl;
-        } finally {
-          removeMasks();
-        }
+        screenshotDataUrl = await takeCleanScreenshot();
       } catch (e) {
         // Screenshot failure is non-fatal for input steps
-      } finally {
-        if (highlightBox && highlightBox.parentNode) highlightBox.remove();
       }
     }
 
@@ -1214,6 +1243,17 @@
     const title = generateStepTitle(element, actionType);
     const description = generateStepDescription(element, actionType);
     const clientStepId = `cs-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+
+    const elementMetadata = getElementMetadata(element);
+    const geometry = getCaptureGeometry(null);
+    elementMetadata.viewport = geometry.viewport;
+    elementMetadata.scroll = geometry.scroll;
+    // No pointer event for inputs: anchor to the field's center
+    elementMetadata.clickPoint = elementMetadata.rect
+      ? { x: elementMetadata.rect.centerX, y: elementMetadata.rect.centerY }
+      : null;
+    elementMetadata.capturedAt = geometry.capturedAt;
+    elementMetadata.action = actionType;
 
     const step = {
       clientStepId: clientStepId,
@@ -1225,7 +1265,7 @@
       url: window.location.href,
       pageTitle: document.title,
       screenshotDataUrl: screenshotDataUrl,
-      elementMetadata: getElementMetadata(element),
+      elementMetadata: elementMetadata,
       timestamp: Date.now()
     };
 
@@ -1740,6 +1780,9 @@
   function setupEventListeners() {
     document.addEventListener('mouseover', handleMouseOver, true);
     document.addEventListener('mouseout', handleMouseOut, true);
+    // Screenshot is taken on pointerdown (before the page reacts to the click);
+    // the click event then attaches the action record to that pre-shot.
+    document.addEventListener('pointerdown', handlePointerDown, true);
     document.addEventListener('click', handleClick, true);
     document.addEventListener('input', handleInput, true);
     document.addEventListener('keydown', handleKeyDown, true);

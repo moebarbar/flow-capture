@@ -12,7 +12,8 @@
     "test:watch": "vitest",
     "db:push": "drizzle-kit push",
     "stripe:setup": "tsx scripts/seed-products.ts",
-    "migrate:screenshots": "tsx scripts/migrate-inline-screenshots.ts"
+    "migrate:screenshots": "tsx scripts/migrate-inline-screenshots.ts",
+    "derivatives:backfill": "tsx scripts/backfill-derivatives.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.85.0",

@@ -3,7 +3,9 @@ const SYNC_CONFIG = {
   maxRetries: 3,
   baseDelayMs: 1000,
   maxDelayMs: 30000,
-  screenshotMaxSizeBytes: 500 * 1024,
+  // Full-frame PNGs at native device pixels run 2–8 MB; a presigned PUT handles
+  // that in one request. Only absurdly large blobs take the chunked path.
+  screenshotMaxSizeBytes: 16 * 1024 * 1024,
   syncIntervalMs: 10000,
   offlineQueueKey: 'flowcapture_offline_queue'
 };
@@ -353,8 +355,10 @@ class SyncManager {
   async uploadScreenshot(dataUrl, stepId) {
     if (!dataUrl) return null;
 
-    const compressedDataUrl = await this.compressScreenshot(dataUrl);
-    const blob = this.dataUrlToBlob(compressedDataUrl);
+    // Phase 1: upload the captureVisibleTab PNG exactly as taken — native
+    // device pixels, no downscale, no JPEG re-encode. The server derives
+    // display/thumb sizes with sharp; the original stays lossless for zoom.
+    const blob = this.dataUrlToBlob(dataUrl);
 
     if (blob.size > SYNC_CONFIG.screenshotMaxSizeBytes * 2) {
       console.warn('[SyncManager] Screenshot too large, uploading in chunks');

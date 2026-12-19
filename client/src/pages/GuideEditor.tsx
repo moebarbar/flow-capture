@@ -38,6 +38,7 @@ import { ApprovalWorkflowPanel } from "@/components/ApprovalWorkflowPanel";
 import { TranslationDialog } from "@/components/TranslationDialog";
 import { VoiceoverPanel } from "@/components/VoiceoverPanel";
 import { RedactionPanel } from "@/components/RedactionPanel";
+import { stepDisplayUrl, stepThumbUrl } from "@/lib/stepImage";
 import { cn } from "@/lib/utils";
 import { motion, AnimatePresence } from "framer-motion";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -1296,7 +1297,7 @@ export default function GuideEditor() {
                                   </div>
                                   <div className="h-16 w-full bg-muted rounded overflow-hidden relative">
                                     {step.imageUrl ? (
-                                      <img src={step.imageUrl} alt="" className="w-full h-full object-cover" />
+                                      <img src={stepThumbUrl(step) || step.imageUrl} alt="" className="w-full h-full object-cover" />
                                     ) : (
                                       <div className="w-full h-full flex items-center justify-center bg-muted/50">
                                         <ImageIcon className="h-6 w-6 text-muted-foreground/30" />
@@ -1373,7 +1374,7 @@ export default function GuideEditor() {
                   <>
                     <StepAnnotator
                       key={selectedStep.id}
-                      imageUrl={selectedStep.imageUrl}
+                      imageUrl={stepDisplayUrl(selectedStep) || selectedStep.imageUrl}
                       annotations={stepAnnotations}
                       editable={isAnnotating}
                       onChange={saveAnnotations}

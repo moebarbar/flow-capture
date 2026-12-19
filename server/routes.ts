@@ -145,6 +145,16 @@ export async function registerRoutes(
     return true;
   }
 
+  /**
+   * Image served for a step on public surfaces. Redaction always wins (the
+   * display derivative is generated from the UNREDACTED original); then the
+   * 1600px display WebP; then the original.
+   */
+  function publicStepImage(s: { imageUrl: string | null; metadata: unknown }): string | null {
+    const m = s.metadata as any;
+    return m?.redactedImageUrl || m?.images?.display || s.imageUrl;
+  }
+
   // Setup other integrations
   registerObjectStorageRoutes(app, { canReadObject: canReadObjectPath });
   registerChatRoutes(app);
@@ -551,6 +561,19 @@ export async function registerRoutes(
         const appBaseUrl = process.env.APP_URL || `http://localhost:${process.env.PORT || 5000}`;
         const meta = (req.body.metadata || {}) as Record<string, any>;
         setImmediate(async () => {
+          // 1. Derive display (1600w webp) + thumb (320w webp) from the
+          //    full-resolution original. Vision then analyzes the display
+          //    variant — the native-pixel PNG can exceed the model's image
+          //    size limit, and 1600px is plenty for UI understanding.
+          let visionImageUrl = step.imageUrl!;
+          try {
+            const { generateStepDerivatives } = await import("./services/derivativeService");
+            const images = await generateStepDerivatives(step.id, step.imageUrl!);
+            if (images?.display) visionImageUrl = images.display;
+          } catch (e) {
+            console.warn(`[Steps] Derivative generation failed for step ${step.id}:`, (e as Error).message);
+          }
+
           // Fetch previous step titles for workflow chain context
           let previousStepTitles: string[] = [];
           try {
@@ -562,7 +585,7 @@ export async function registerRoutes(
               .map(s => s.title || 'Untitled step');
           } catch (_) {}
 
-          analyzeStepWithVision(step.id, step.imageUrl!, {
+          analyzeStepWithVision(step.id, visionImageUrl, {
             actionType: step.actionType,
             selector: step.selector,
             url: step.url,
@@ -1112,7 +1135,7 @@ export async function registerRoutes(
           order: s.order,
           title: s.title,
           description: s.description,
-          imageUrl: signObjectPath((s.metadata as any)?.redactedImageUrl || s.imageUrl),
+          imageUrl: signObjectPath(publicStepImage(s)),
           actionType: s.actionType,
           metadata: s.metadata,
         })),
@@ -1146,7 +1169,7 @@ export async function registerRoutes(
     // absolute, signed URLs (7-day TTL) or they'd 401 for the reader.
     const exportBaseUrl = getAppBaseUrl(req);
     const exportImageUrl = (step: typeof sortedSteps[number]): string | null => {
-      const raw = (step.metadata as any)?.redactedImageUrl || step.imageUrl;
+      const raw = publicStepImage(step);
       if (!raw) return null;
       const signed = signObjectPath(raw, EXPORT_IMAGE_TTL_SEC);
       return signed && signed.startsWith("/") ? `${exportBaseUrl}${signed}` : signed;
@@ -1273,7 +1296,7 @@ export async function registerRoutes(
           order: s.order,
           title: s.title,
           description: s.description,
-          imageUrl: signObjectPath((s.metadata as any)?.redactedImageUrl || s.imageUrl),
+          imageUrl: signObjectPath(publicStepImage(s)),
           actionType: s.actionType,
           metadata: s.metadata,
         })),
@@ -4821,7 +4844,7 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
           order: s.order,
           title: s.title,
           description: s.description,
-          imageUrl: signObjectPath((s.metadata as any)?.redactedImageUrl || s.imageUrl),
+          imageUrl: signObjectPath(publicStepImage(s)),
           actionType: s.actionType,
           selector: s.selector
         }))
@@ -5563,7 +5586,7 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
         }
         if (step.imageUrl) {
           content += `<figure class="step-image">\n`;
-          content += `<img src="${(step.metadata as any)?.redactedImageUrl || step.imageUrl}" alt="${step.title || 'Step ' + (index + 1)}" />\n`;
+          content += `<img src="${publicStepImage(step)}" alt="${step.title || 'Step ' + (index + 1)}" />\n`;
           content += `</figure>\n`;
         }
         content += `</div>\n\n`;
@@ -5631,7 +5654,7 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
           content += `<p>${step.description}</p>\n`;
         }
         if (step.imageUrl) {
-          content += `<img src="${(step.metadata as any)?.redactedImageUrl || step.imageUrl}" alt="${step.title || 'Step image'}" />\n`;
+          content += `<img src="${publicStepImage(step)}" alt="${step.title || 'Step image'}" />\n`;
         }
         content += '\n';
       });

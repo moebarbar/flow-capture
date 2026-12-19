@@ -1126,19 +1126,11 @@ async function handleStepCaptured(stepData, tabId) {
     }
   }
 
-  // Crop to element bounds so screenshots show the relevant area, not the entire page
-  const elementRect = stepData.elementMetadata?.rect;
-  if (localScreenshotDataUrl && elementRect && elementRect.width > 0 && elementRect.height > 0) {
-    try {
-      localScreenshotDataUrl = await cropScreenshotToElement(
-        localScreenshotDataUrl,
-        elementRect,
-        elementRect.devicePixelRatio || 1
-      );
-    } catch (e) {
-      console.warn('[FlowCapture] Screenshot crop failed, keeping full screenshot:', e.message);
-    }
-  }
+  // FULL-FRAME CAPTURE (Product plan Phase 1): keep the entire viewport
+  // screenshot at native device pixels. Nothing is cropped and nothing is
+  // burned into the pixels — the click position, element rect, viewport and
+  // scroll offsets travel in elementMetadata, and the viewer draws the
+  // highlight/zoom at render time where it stays sharp and editable.
 
   machine.incrementTabStepCount(targetTabId);
 
@@ -1468,87 +1460,9 @@ async function syncStepsToServer() {
   return { success: true, stepCount: machine.state.steps.length, ...result };
 }
 
-/**
- * Crop a full-page screenshot tightly around the clicked element, then overlay
- * a click-indicator (ripple + dot) so it's obvious where the user clicked.
- * rect is in CSS pixels; dpr scales it to physical pixels in the captured image.
- */
-async function cropScreenshotToElement(dataUrl, rect, dpr) {
-  // Keep padding small so the element fills the frame and the action is obvious
-  const PADDING_CSS = 40;
-
-  const blob = dataUrlToBlob(dataUrl);
-  const bitmap = await createImageBitmap(blob);
-
-  // Convert CSS pixel bounds → physical pixel bounds in the screenshot
-  const pLeft   = Math.max(0, Math.round((rect.left   - PADDING_CSS) * dpr));
-  const pTop    = Math.max(0, Math.round((rect.top    - PADDING_CSS) * dpr));
-  const pRight  = Math.min(bitmap.width,  Math.round((rect.left + rect.width  + PADDING_CSS) * dpr));
-  const pBottom = Math.min(bitmap.height, Math.round((rect.top  + rect.height + PADDING_CSS) * dpr));
-
-  const cropW = pRight - pLeft;
-  const cropH = pBottom - pTop;
-
-  if (cropW <= 0 || cropH <= 0) {
-    bitmap.close();
-    return dataUrl; // fallback: element not visible in screenshot
-  }
-
-  // Scale so output is ~800px wide (tight zoom, loads fast, looks sharp)
-  const TARGET_WIDTH = 800;
-  const scale = cropW > TARGET_WIDTH ? TARGET_WIDTH / cropW : 1;
-  const outW = Math.round(cropW * scale);
-  const outH = Math.round(cropH * scale);
-
-  const canvas = new OffscreenCanvas(outW, outH);
-  const ctx = canvas.getContext('2d');
-  ctx.drawImage(bitmap, pLeft, pTop, cropW, cropH, 0, 0, outW, outH);
-  bitmap.close();
-
-  // ── Click indicator ──────────────────────────────────────────────────────────
-  // Compute the element center position in the output canvas
-  const elemCenterXPhys = (rect.left + rect.width  / 2) * dpr;
-  const elemCenterYPhys = (rect.top  + rect.height / 2) * dpr;
-  const cx = Math.round((elemCenterXPhys - pLeft) * scale);
-  const cy = Math.round((elemCenterYPhys - pTop ) * scale);
-
-  // Outer ring (ripple)
-  const rippleR = Math.round(Math.max(18, Math.min(rect.width, rect.height) * dpr * scale * 0.55));
-  ctx.beginPath();
-  ctx.arc(cx, cy, rippleR, 0, Math.PI * 2);
-  ctx.strokeStyle = 'rgba(239, 68, 68, 0.45)';
-  ctx.lineWidth = Math.max(2, rippleR * 0.18);
-  ctx.stroke();
-
-  // Middle ring
-  const midR = Math.round(rippleR * 0.6);
-  ctx.beginPath();
-  ctx.arc(cx, cy, midR, 0, Math.PI * 2);
-  ctx.strokeStyle = 'rgba(239, 68, 68, 0.7)';
-  ctx.lineWidth = Math.max(1.5, midR * 0.15);
-  ctx.stroke();
-
-  // Solid center dot
-  const dotR = Math.max(4, Math.round(midR * 0.35));
-  ctx.beginPath();
-  ctx.arc(cx, cy, dotR, 0, Math.PI * 2);
-  ctx.fillStyle = '#ef4444';
-  ctx.fill();
-
-  // ── Subtle dim border to frame the crop ─────────────────────────────────────
-  ctx.strokeStyle = 'rgba(0,0,0,0.08)';
-  ctx.lineWidth = 1;
-  ctx.strokeRect(0.5, 0.5, outW - 1, outH - 1);
-
-  const compressed = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.88 });
-  const buf = await compressed.arrayBuffer();
-  const bytes = new Uint8Array(buf);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 8192) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-  }
-  return `data:image/jpeg;base64,${btoa(binary)}`;
-}
+// cropScreenshotToElement was deleted here (Product plan Phase 1): cropping at
+// capture time destroyed the full frame and burned a red ring into the pixels.
+// The full screenshot is uploaded as taken; highlights are drawn at view time.
 
 function dataUrlToBlob(dataUrl) {
   const parts = dataUrl.split(',');

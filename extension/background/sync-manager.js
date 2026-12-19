@@ -361,14 +361,20 @@ class SyncManager {
       return await this.uploadLargeScreenshot(blob, stepId);
     }
 
+    // Send the blob's REAL type (compression produces image/jpeg) — the server
+    // binds it into the presigned PUT and serves it back, so stored objects are
+    // never JPEG bytes labelled image/png.
+    const contentType = blob.type || 'image/png';
+    const ext = contentType === 'image/jpeg' ? 'jpg' : 'png';
+
     const presignedResponse = await this.fetchWithTimeout(
       `${this.apiBaseUrl}/api/uploads/request-url`,
       this.buildFetchOptions({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: `step_${stepId}.png`,
-          contentType: 'image/png',
+          name: `step_${stepId}.${ext}`,
+          contentType,
           size: blob.size
         })
       }),
@@ -381,13 +387,14 @@ class SyncManager {
 
     const { uploadURL, objectPath } = await presignedResponse.json();
 
-    // PUT to the presigned GCS URL - no auth headers needed here (it's a signed URL)
+    // PUT to the presigned URL - no auth headers needed here (it's a signed URL).
+    // Content-Type must match what request-url was told (it's part of the signature).
     const uploadResponse = await this.fetchWithTimeout(
       uploadURL,
       {
         method: 'PUT',
         body: blob,
-        headers: { 'Content-Type': 'image/png' }
+        headers: { 'Content-Type': contentType }
       },
       30000
     );
@@ -441,8 +448,8 @@ class SyncManager {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: `step_${stepId}.png`,
-          contentType: 'image/png',
+          name: `step_${stepId}.${blob.type === 'image/jpeg' ? 'jpg' : 'png'}`,
+          contentType: blob.type || 'image/png',
           totalChunks,
           totalSize: blob.size
         })
@@ -504,14 +511,16 @@ class SyncManager {
   }
 
   async uploadScreenshotDirect(blob, stepId) {
+    const contentType = blob.type || 'image/png';
+    const ext = contentType === 'image/jpeg' ? 'jpg' : 'png';
     const presignedResponse = await this.fetchWithTimeout(
       `${this.apiBaseUrl}/api/uploads/request-url`,
       this.buildFetchOptions({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: `step_${stepId}.png`,
-          contentType: 'image/png'
+          name: `step_${stepId}.${ext}`,
+          contentType
         })
       }),
       5000
@@ -526,7 +535,7 @@ class SyncManager {
     const uploadResponse = await fetch(uploadURL, {
       method: 'PUT',
       body: blob,
-      headers: { 'Content-Type': 'image/png' }
+      headers: { 'Content-Type': contentType }
     });
 
     if (!uploadResponse.ok) {

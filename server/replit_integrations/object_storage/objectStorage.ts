@@ -265,8 +265,12 @@ export class ObjectStorageService {
    * Create a presigned upload target. The client PUTs the file to uploadURL;
    * objectPath is what gets stored in the DB and served via GET /objects/...
    */
-  async createUploadTarget(): Promise<{ uploadURL: string; objectPath: string }> {
-    if (isS3Configured()) return s3Storage.createUploadTarget();
+  async createUploadTarget(
+    contentType?: string
+  ): Promise<{ uploadURL: string; objectPath: string }> {
+    if (isS3Configured()) return s3Storage.createUploadTarget(contentType);
+    // GCS: the signature intentionally doesn't bind Content-Type (see
+    // signObjectURL); GCS stores whatever Content-Type header the PUT sends.
     const bucketName = getDefaultBucketName();
     const key = `uploads/${randomUUID()}`;
     const uploadURL = await signObjectURL({

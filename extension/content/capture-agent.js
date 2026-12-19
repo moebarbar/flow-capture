@@ -622,6 +622,9 @@
       return `${verb} "${elementLabel}"`;
     } else if (elementTypeName) {
       return `${verb} ${elementTypeName}`;
+    } else if (metadata.nearestHeading) {
+      // Last resort before "Element": anchor the step to the section heading
+      return `${verb} in "${truncateText(metadata.nearestHeading, 40)}"`;
     } else {
       return `${verb} Element`;
     }
@@ -673,13 +676,46 @@
 
   function getElementLabel(element, metadata) {
     if (metadata.ariaLabel) return metadata.ariaLabel;
+
+    // Accessible name via aria-labelledby: resolve the referenced elements' text
+    try {
+      const labelledBy = element.getAttribute && element.getAttribute('aria-labelledby');
+      if (labelledBy) {
+        const text = labelledBy
+          .split(/\s+/)
+          .map(id => document.getElementById(id)?.textContent?.trim() || '')
+          .filter(Boolean)
+          .join(' ')
+          .trim();
+        if (text) return text.slice(0, 80);
+      }
+    } catch (e) { /* non-fatal */ }
+
     if (metadata.title) return metadata.title;
     if (metadata.innerText) return metadata.innerText;
     if (metadata.placeholder) return metadata.placeholder;
     if (metadata.alt) return metadata.alt;
+    if (metadata.associatedLabel) return metadata.associatedLabel;
     if (metadata.name) return humanizeString(metadata.name);
     if (metadata.id) return humanizeString(metadata.id);
     if (metadata.dataTestId) return humanizeString(metadata.dataTestId);
+
+    // Nothing on the element itself (icon inside a button, span inside a link):
+    // climb to the nearest interactive ancestor and use its label.
+    try {
+      const interactive = element.closest &&
+        element.closest('button, a, [role="button"], [role="link"], [role="menuitem"], [role="tab"], label');
+      if (interactive && interactive !== element) {
+        const t = (
+          interactive.getAttribute('aria-label') ||
+          interactive.innerText ||
+          interactive.textContent ||
+          ''
+        ).trim().replace(/\s+/g, ' ');
+        if (t) return t.slice(0, 80);
+      }
+    } catch (e) { /* non-fatal */ }
+
     return '';
   }
 

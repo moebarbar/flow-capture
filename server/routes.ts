@@ -14,7 +14,12 @@ import { stripeService } from "./stripeService";
 import { getStripePublishableKey } from "./stripeClient";
 import { getAppBaseUrl, models } from "./config";
 import { insertBlogPostSchema, users, steps, guideVersions, SUPPORTED_LANGUAGES } from "@shared/schema";
-import { eq, desc, sql } from "drizzle-orm";
+import { eq, desc, sql, or } from "drizzle-orm";
+import {
+  signObjectPath,
+  signObjectUrlsInHtml,
+  EXPORT_IMAGE_TTL_SEC,
+} from "./lib/signedObjects";
 import bcrypt from "bcrypt";
 import crypto from "crypto";
 import helmet from "helmet";
@@ -117,8 +122,31 @@ export async function registerRoutes(
   await setupAuth(app);
   registerAuthRoutes(app);
 
+  /**
+   * Ownership check for authenticated /objects/ reads: when the object is a
+   * step's screenshot (original or redacted), the reader must have access to
+   * the owning guide. Objects not attached to any step (fresh uploads, audio,
+   * logos, KB images) stay readable by any authenticated user — their keys are
+   * unguessable UUIDs and public surfaces use signed URLs instead.
+   */
+  async function canReadObjectPath(userId: string, objectPath: string): Promise<boolean> {
+    const cleanPath = objectPath.split("?")[0];
+    const owning = await db
+      .select({ flowId: steps.flowId })
+      .from(steps)
+      .where(
+        or(
+          eq(steps.imageUrl, cleanPath),
+          sql`${steps.metadata}->>'redactedImageUrl' = ${cleanPath}`
+        )
+      )
+      .limit(1);
+    if (owning.length > 0) return canAccessGuide(userId, owning[0].flowId);
+    return true;
+  }
+
   // Setup other integrations
-  registerObjectStorageRoutes(app);
+  registerObjectStorageRoutes(app, { canReadObject: canReadObjectPath });
   registerChatRoutes(app);
   registerImageRoutes(app);
 
@@ -131,8 +159,10 @@ export async function registerRoutes(
     try {
       const { objectStorageService } = await import("./replit_integrations/object_storage/objectStorage");
 
-      // Get presigned URL for upload
-      const { uploadURL, objectPath } = await objectStorageService.createUploadTarget();
+      // Get presigned URL for upload (bind the real content type when given)
+      const contentType = typeof req.body?.contentType === 'string' && req.body.contentType
+        ? req.body.contentType : undefined;
+      const { uploadURL, objectPath } = await objectStorageService.createUploadTarget(contentType);
 
       // Return the upload URL and path for client to use
       res.json({
@@ -1075,14 +1105,14 @@ export async function registerRoutes(
           id: guide.id,
           title: guide.title,
           description: guide.description,
-          coverImageUrl: guide.coverImageUrl,
+          coverImageUrl: signObjectPath(guide.coverImageUrl),
         },
         steps: steps.map(s => ({
           id: s.id,
           order: s.order,
           title: s.title,
           description: s.description,
-          imageUrl: (s.metadata as any)?.redactedImageUrl || s.imageUrl,
+          imageUrl: signObjectPath((s.metadata as any)?.redactedImageUrl || s.imageUrl),
           actionType: s.actionType,
           metadata: s.metadata,
         })),
@@ -1111,7 +1141,17 @@ export async function registerRoutes(
     
     const steps = await storage.getStepsByGuide(guideId);
     const sortedSteps = [...steps].sort((a, b) => a.order - b.order);
-    
+
+    // The export is a standalone file opened outside any session: images need
+    // absolute, signed URLs (7-day TTL) or they'd 401 for the reader.
+    const exportBaseUrl = getAppBaseUrl(req);
+    const exportImageUrl = (step: typeof sortedSteps[number]): string | null => {
+      const raw = (step.metadata as any)?.redactedImageUrl || step.imageUrl;
+      if (!raw) return null;
+      const signed = signObjectPath(raw, EXPORT_IMAGE_TTL_SEC);
+      return signed && signed.startsWith("/") ? `${exportBaseUrl}${signed}` : signed;
+    };
+
     const html = `<!DOCTYPE html>
 <html>
 <head>
@@ -1141,7 +1181,7 @@ export async function registerRoutes(
       <h2 class="step-title">${step.title || `Step ${index + 1}`}</h2>
     </div>
     ${step.description ? `<p class="step-description">${step.description}</p>` : ''}
-    ${step.imageUrl ? `<img class="step-image" src="${(step.metadata as any)?.redactedImageUrl || step.imageUrl}" alt="${step.title || 'Step screenshot'}" />` : ''}
+    ${exportImageUrl(step) ? `<img class="step-image" src="${exportImageUrl(step)}" alt="${step.title || 'Step screenshot'}" />` : ''}
   </div>
   `).join('')}
 </body>
@@ -1226,14 +1266,14 @@ export async function registerRoutes(
           id: guide.id,
           title: guide.title,
           description: guide.description,
-          coverImageUrl: guide.coverImageUrl,
+          coverImageUrl: signObjectPath(guide.coverImageUrl),
         },
         steps: steps.map(s => ({
           id: s.id,
           order: s.order,
           title: s.title,
           description: s.description,
-          imageUrl: (s.metadata as any)?.redactedImageUrl || s.imageUrl,
+          imageUrl: signObjectPath((s.metadata as any)?.redactedImageUrl || s.imageUrl),
           actionType: s.actionType,
           metadata: s.metadata,
         })),
@@ -1391,9 +1431,21 @@ Write a clear, accurate description for this step.`
         return res.status(400).json({ message: "Either imageUrl or imageBase64 is required" });
       }
 
-      const imageContent = imageBase64
-        ? { type: "image" as const, source: { type: "base64" as const, media_type: "image/png" as const, data: imageBase64 } }
-        : { type: "image" as const, source: { type: "url" as const, url: imageUrl as string } };
+      let imageContent;
+      if (imageBase64) {
+        const buf = Buffer.from(imageBase64, "base64");
+        const { sniffMediaType } = await import("./services/visionService");
+        imageContent = { type: "image" as const, source: { type: "base64" as const, media_type: sniffMediaType(buf), data: imageBase64 } };
+      } else if (typeof imageUrl === "string" && imageUrl.startsWith("/objects/")) {
+        // Our own stored object: Claude can't fetch a relative (and now
+        // authenticated) path — read it straight from the bucket instead.
+        const { objectStorageService } = await import("./replit_integrations/object_storage");
+        const { sniffMediaType } = await import("./services/visionService");
+        const buf = await objectStorageService.readObjectBuffer(imageUrl);
+        imageContent = { type: "image" as const, source: { type: "base64" as const, media_type: sniffMediaType(buf), data: buf.toString("base64") } };
+      } else {
+        imageContent = { type: "image" as const, source: { type: "url" as const, url: imageUrl as string } };
+      }
 
       // Build grounded context
       const groundedInfo = [];
@@ -2685,7 +2737,13 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
   app.get('/api/blog', async (req, res) => {
     try {
       const posts = await storage.getAllBlogPosts(20, 0);
-      const publishedPosts = posts.filter(p => p.status === 'published');
+      const publishedPosts = posts
+        .filter(p => p.status === 'published')
+        .map(p => ({
+          ...p,
+          featuredImageUrl: signObjectPath(p.featuredImageUrl),
+          content: signObjectUrlsInHtml(p.content),
+        }));
       res.json({ data: publishedPosts });
     } catch (error) {
       res.json({ data: [] });
@@ -2698,7 +2756,11 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
       if (!post || post.status !== 'published') {
         return res.status(404).json({ message: 'Post not found' });
       }
-      res.json(post);
+      res.json({
+        ...post,
+        featuredImageUrl: signObjectPath(post.featuredImageUrl),
+        content: signObjectUrlsInHtml(post.content),
+      });
     } catch (error) {
       res.status(500).json({ message: 'Failed to get post' });
     }
@@ -2724,7 +2786,7 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
         id: page.id,
         title: page.title,
         slug: page.slug,
-        content: page.content,
+        content: signObjectUrlsInHtml(page.content),
         metaDescription: page.metaDescription,
       });
     } catch (error) {
@@ -2750,8 +2812,8 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
       res.json({
         siteName: settings.siteName,
         siteDescription: settings.siteDescription,
-        logoUrl: settings.logoUrl,
-        faviconUrl: settings.faviconUrl,
+        logoUrl: signObjectPath(settings.logoUrl),
+        faviconUrl: signObjectPath(settings.faviconUrl),
         primaryColor: settings.primaryColor,
         secondaryColor: settings.secondaryColor,
         accentColor: settings.accentColor,
@@ -4759,7 +4821,7 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
           order: s.order,
           title: s.title,
           description: s.description,
-          imageUrl: (s.metadata as any)?.redactedImageUrl || s.imageUrl,
+          imageUrl: signObjectPath((s.metadata as any)?.redactedImageUrl || s.imageUrl),
           actionType: s.actionType,
           selector: s.selector
         }))
@@ -4875,7 +4937,7 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
       const branding = await storage.getKbBranding();
       // Merge with defaults to ensure all fields are present (handle null values)
       const mergedBranding = branding ? {
-        logoUrl: branding.logoUrl ?? defaultKbBranding.logoUrl,
+        logoUrl: signObjectPath(branding.logoUrl ?? defaultKbBranding.logoUrl),
         primaryColor: branding.primaryColor ?? defaultKbBranding.primaryColor,
         accentColor: branding.accentColor ?? defaultKbBranding.accentColor,
         headerTitle: branding.headerTitle ?? defaultKbBranding.headerTitle,
@@ -4950,7 +5012,11 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
     try {
       const categoryId = req.query.categoryId ? parseInt(req.query.categoryId as string) : undefined;
       const articles = await storage.getPublishedKbArticles(categoryId);
-      res.json(articles);
+      res.json(articles.map(a => ({
+        ...a,
+        featuredImageUrl: signObjectPath((a as any).featuredImageUrl),
+        content: signObjectUrlsInHtml((a as any).content),
+      })));
     } catch (error) {
       console.error('Error fetching KB articles:', error);
       res.status(500).json({ message: 'Failed to fetch articles' });
@@ -4965,7 +5031,11 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
         return res.json([]);
       }
       const articles = await storage.searchKbArticles(query);
-      res.json(articles);
+      res.json(articles.map(a => ({
+        ...a,
+        featuredImageUrl: signObjectPath((a as any).featuredImageUrl),
+        content: signObjectUrlsInHtml((a as any).content),
+      })));
     } catch (error) {
       console.error('Error searching KB articles:', error);
       res.status(500).json({ message: 'Failed to search articles' });
@@ -4982,7 +5052,11 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
       }
       // Increment view count
       await storage.incrementKbArticleViewCount(article.id);
-      res.json(article);
+      res.json({
+        ...article,
+        featuredImageUrl: signObjectPath(article.featuredImageUrl),
+        content: signObjectUrlsInHtml(article.content),
+      });
     } catch (error) {
       console.error('Error fetching KB article:', error);
       res.status(500).json({ message: 'Failed to fetch article' });

@@ -1020,14 +1020,21 @@ async function stopCapture() {
         try {
           const requestingTab = await chrome.tabs.get(requestingAppTabId);
           if (requestingTab) {
-            // Focus the requesting tab
-            await chrome.tabs.update(requestingAppTabId, { active: true });
+            const alreadyOnEditor = (requestingTab.url || '').startsWith(editorUrl);
+            if (alreadyOnEditor) {
+              // Editor already open for this guide: focus it and let the SPA
+              // refresh its step list via the completion message.
+              await chrome.tabs.update(requestingAppTabId, { active: true });
+              await chrome.tabs.sendMessage(requestingAppTabId, completionPayload);
+            } else {
+              // Deterministically land the user in the editor — a message alone
+              // is only handled if the editor page happens to be mounted.
+              await chrome.tabs.update(requestingAppTabId, { url: editorUrl, active: true });
+            }
             if (requestingTab.windowId) {
               await chrome.windows.update(requestingTab.windowId, { focused: true });
             }
-            // Send completion message via content script
-            await chrome.tabs.sendMessage(requestingAppTabId, completionPayload);
-            console.log('[FlowCapture] Sent completion to requesting tab:', requestingAppTabId);
+            console.log('[FlowCapture] Opened editor in requesting tab:', requestingAppTabId);
           }
         } catch (e) {
           console.log('[FlowCapture] Could not notify requesting tab, opening new editor tab:', e.message);

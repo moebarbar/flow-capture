@@ -78,11 +78,20 @@ export function safeServeContentType(rawType: string | undefined): { contentType
 }
 
 export const s3Storage = {
-  async createUploadTarget(): Promise<{ uploadURL: string; objectPath: string }> {
+  async createUploadTarget(
+    contentType?: string
+  ): Promise<{ uploadURL: string; objectPath: string }> {
     const key = `uploads/${randomUUID()}`;
+    // Binding ContentType signs it into the presigned PUT: the client must send
+    // the same Content-Type header, and R2 stores it as the object's real type
+    // (served back by safeServeContentType — no more JPEG bytes labelled PNG).
     const uploadURL = await getSignedUrl(
       client(),
-      new PutObjectCommand({ Bucket: getBucket(), Key: key }),
+      new PutObjectCommand({
+        Bucket: getBucket(),
+        Key: key,
+        ...(contentType ? { ContentType: contentType } : {}),
+      }),
       { expiresIn: 900 }
     );
     return { uploadURL, objectPath: `/objects/${key}` };

@@ -4,6 +4,10 @@ import { db } from "../db";
 import { steps, guides } from "@shared/schema";
 import { eq, asc } from "drizzle-orm";
 import { safeFetch } from "../lib/ssrf";
+import {
+  objectStorageService,
+  isObjectStorageConfigured,
+} from "../replit_integrations/object_storage";
 
 interface StepContext {
   actionType: string;
@@ -39,17 +43,65 @@ interface VisionAnalysis {
   stepType: string;
 }
 
-async function fetchImageAsBase64(imageUrl: string, appBaseUrl: string): Promise<string | null> {
+export type ImageMediaType = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+
+/** Detect the real image type from magic bytes — never trust the label. */
+export function sniffMediaType(buf: Buffer): ImageMediaType {
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  if (buf.length >= 4 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return "image/gif";
+  if (
+    buf.length >= 12 &&
+    buf.toString("ascii", 0, 4) === "RIFF" &&
+    buf.toString("ascii", 8, 12) === "WEBP"
+  ) return "image/webp";
+  return "image/png";
+}
+
+interface FetchedImage {
+  base64: string;
+  mediaType: ImageMediaType;
+}
+
+/**
+ * Load a step image for vision analysis.
+ * - /objects/ paths read STRAIGHT from object storage (R2/GCS) — never a round
+ *   trip through APP_URL, so a bad env var can't break AI for every step.
+ * - data: URLs (storage-unconfigured fallback) are decoded in place.
+ * - Absolute http(s) URLs (rare) are SSRF-validated.
+ */
+async function fetchImageAsBase64(imageUrl: string, appBaseUrl: string): Promise<FetchedImage | null> {
   try {
-    // Relative paths resolve to our own object storage; absolute URLs (rare —
-    // only if a step's imageUrl was set to an external URL) are SSRF-validated.
-    const isRelative = !imageUrl.startsWith('http');
-    const fullUrl = isRelative ? `${appBaseUrl}${imageUrl}` : imageUrl;
-    const response = isRelative ? await fetch(fullUrl) : await safeFetch(fullUrl);
+    if (imageUrl.startsWith("data:")) {
+      const comma = imageUrl.indexOf(",");
+      if (comma === -1) return null;
+      const meta = imageUrl.slice(5, comma); // e.g. "image/png;base64"
+      const data = imageUrl.slice(comma + 1);
+      const base64 = meta.includes("base64")
+        ? data
+        : Buffer.from(decodeURIComponent(data)).toString("base64");
+      const buf = Buffer.from(base64, "base64");
+      return { base64: buf.toString("base64"), mediaType: sniffMediaType(buf) };
+    }
+
+    if (!imageUrl.startsWith("http")) {
+      // Our own stored object — read directly from the bucket when configured.
+      if (isObjectStorageConfigured()) {
+        const buf = await objectStorageService.readObjectBuffer(imageUrl);
+        return { base64: buf.toString("base64"), mediaType: sniffMediaType(buf) };
+      }
+      // Last-resort fallback: fetch through our own base URL.
+      const response = await fetch(`${appBaseUrl}${imageUrl}`);
+      if (!response.ok) return null;
+      const buf = Buffer.from(await response.arrayBuffer());
+      return { base64: buf.toString("base64"), mediaType: sniffMediaType(buf) };
+    }
+
+    const response = await safeFetch(imageUrl);
     if (!response.ok) return null;
-    const buffer = await response.arrayBuffer();
-    return Buffer.from(buffer).toString('base64');
-  } catch {
+    const buf = Buffer.from(await response.arrayBuffer());
+    return { base64: buf.toString("base64"), mediaType: sniffMediaType(buf) };
+  } catch (err) {
+    console.warn(`[VisionService] Image fetch failed for ${imageUrl.slice(0, 80)}:`, (err as Error).message);
     return null;
   }
 }
@@ -67,8 +119,8 @@ export async function analyzeStepWithVision(
   previousStepTitles?: string[]
 ): Promise<void> {
   try {
-    const base64 = await fetchImageAsBase64(imageUrl, appBaseUrl);
-    if (!base64) {
+    const image = await fetchImageAsBase64(imageUrl, appBaseUrl);
+    if (!image) {
       console.warn(`[VisionService] Could not fetch image for step ${stepId}`);
       return;
     }
@@ -136,7 +188,7 @@ Return ONLY valid JSON — no markdown, no code fences:
           content: [
             {
               type: "image",
-              source: { type: "base64", media_type: "image/png", data: base64 },
+              source: { type: "base64", media_type: image.mediaType, data: image.base64 },
             },
             {
               type: "text",

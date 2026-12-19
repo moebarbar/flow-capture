@@ -9,6 +9,7 @@ import { Lock, Eye, EyeOff, AlertCircle, FileText, Loader2, Globe } from "lucide
 import { motion } from "framer-motion";
 import { cn } from "@/lib/utils";
 import { StepAnnotator } from "@/components/StepAnnotator";
+import { StepFigure, hasStepGeometry } from "@/components/StepFigure";
 
 type SharedGuideInfo = {
   title: string;
@@ -320,15 +321,27 @@ export default function SharedGuidePage() {
             >
               <Card className="overflow-hidden">
                 {currentStepData.imageUrl && (
-                  <div className="aspect-video bg-muted relative">
-                    <StepAnnotator
+                  hasStepGeometry(currentStepData.metadata) ? (
+                    <StepFigure
                       key={currentStepData.id}
                       imageUrl={currentStepData.imageUrl}
-                      annotations={(currentStepData.metadata as any)?.annotations || []}
-                      editable={false}
-                      imgClassName="w-full h-full object-contain"
+                      metadata={currentStepData.metadata}
+                      stepNumber={currentStep + 1}
+                      zoom="auto"
+                      animate
+                      className="w-full"
                     />
-                  </div>
+                  ) : (
+                    <div className="aspect-video bg-muted relative">
+                      <StepAnnotator
+                        key={currentStepData.id}
+                        imageUrl={currentStepData.imageUrl}
+                        annotations={(currentStepData.metadata as any)?.annotations || []}
+                        editable={false}
+                        imgClassName="w-full h-full object-contain"
+                      />
+                    </div>
+                  )
                 )}
                 <CardContent className="p-6">
                   <div className="flex items-start gap-4">

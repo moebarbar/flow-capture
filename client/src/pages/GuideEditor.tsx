@@ -39,6 +39,7 @@ import { TranslationDialog } from "@/components/TranslationDialog";
 import { VoiceoverPanel } from "@/components/VoiceoverPanel";
 import { RedactionPanel } from "@/components/RedactionPanel";
 import { stepDisplayUrl, stepThumbUrl } from "@/lib/stepImage";
+import { StepFigure, hasStepGeometry, type StepFigureZoom } from "@/components/StepFigure";
 import { cn } from "@/lib/utils";
 import { motion, AnimatePresence } from "framer-motion";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -751,6 +752,7 @@ export default function GuideEditor() {
 
   // Annotations: stored normalized (0..1) in step.metadata.annotations
   const [isAnnotating, setIsAnnotating] = useState(false);
+  const [figureZoom, setFigureZoom] = useState<StepFigureZoom>("off");
   const stepAnnotations: any[] = ((selectedStep?.metadata as any)?.annotations) || [];
   const saveAnnotations = (annotations: any[]) => {
     if (!selectedStep) return;
@@ -1372,15 +1374,45 @@ export default function GuideEditor() {
                 
                 {selectedStep.imageUrl ? (
                   <>
-                    <StepAnnotator
-                      key={selectedStep.id}
-                      imageUrl={stepDisplayUrl(selectedStep) || selectedStep.imageUrl}
-                      annotations={stepAnnotations}
-                      editable={isAnnotating}
-                      onChange={saveAnnotations}
-                      className="w-full h-full"
-                      imgClassName="w-full h-full object-contain bg-gray-900"
-                    />
+                    {!isAnnotating && hasStepGeometry(selectedStep.metadata) ? (
+                      <>
+                        <StepFigure
+                          key={selectedStep.id}
+                          imageUrl={stepDisplayUrl(selectedStep) || selectedStep.imageUrl}
+                          metadata={selectedStep.metadata}
+                          stepNumber={sortedSteps.findIndex(s => s.id === selectedStep.id) + 1}
+                          zoom={figureZoom}
+                          className="w-full h-full"
+                          imgClassName="object-contain bg-gray-900"
+                        />
+                        {/* Zoom control: Off / Auto / Tight */}
+                        <div className="absolute top-3 right-3 z-30 flex rounded-md overflow-hidden border border-white/20 bg-black/50 backdrop-blur-sm text-xs">
+                          {(["off", "auto", "tight"] as const).map(mode => (
+                            <button
+                              key={mode}
+                              onClick={() => setFigureZoom(mode)}
+                              className={cn(
+                                "px-2.5 py-1 capitalize transition-colors",
+                                figureZoom === mode ? "bg-primary text-primary-foreground" : "text-white/80 hover:bg-white/10"
+                              )}
+                              data-testid={`button-zoom-${mode}`}
+                            >
+                              {mode}
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    ) : (
+                      <StepAnnotator
+                        key={selectedStep.id}
+                        imageUrl={stepDisplayUrl(selectedStep) || selectedStep.imageUrl}
+                        annotations={stepAnnotations}
+                        editable={isAnnotating}
+                        onChange={saveAnnotations}
+                        className="w-full h-full"
+                        imgClassName="w-full h-full object-contain bg-gray-900"
+                      />
+                    )}
 
                     {/* Element zoom animation for element captures */}
                     {!isAnnotating && selectedStep.metadata && (selectedStep.metadata as any).isElementCapture && (

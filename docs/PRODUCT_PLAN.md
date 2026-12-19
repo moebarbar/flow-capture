@@ -221,6 +221,19 @@ The shared page is what customers’ customers see, so it is the product. Rebuil
 - Add a step by hand: upload a screenshot or take one from the extension, for steps that happen outside the browser.
 - Autosave with a visible saved state, undo across the whole editor, and keyboard shortcuts for next step, previous step, delete, and merge.
 
+### Retire the annotation toolbar
+
+The floating toolbar (select, circle, rectangle, arrow, text, undo, delete, “N annotations”) solves a problem the product should not have. It asks the user to draw by hand what the capture already knows: where the click was. On today’s small crops it is worse than useless; every new text label lands on the same default spot and stacks (“Click to edit” three times over one button). Remove it as a mode and fold its few real uses into direct manipulation:
+
+- The highlight and marker come free from `StepFigure`. The user never draws them.
+- Need to point at a second thing in the same step? Click anywhere on the figure while holding Shift to add a second numbered marker. Drag to move, press Delete to remove.
+- Need a callout? Double-click the figure to drop a short note anchored to that point; it renders as a chip with a leader line, never as free-floating text.
+- Need to hide something? Drag a rectangle with the Blur tool (one button in the Image tab of the inspector), which also feeds the redaction service.
+- Arrows and freehand shapes go away. Nobody draws good arrows; the spotlight and zoom replace them.
+- Keep the existing normalized-coordinate storage in `StepAnnotator` for markers, notes and blur regions, so old annotations still render.
+
+Done when a new user can make a step clearer without discovering a drawing mode, and the word “annotation” appears nowhere in the UI.
+
 ### Quality bar
 
 - No panel opens by default except the inspector.

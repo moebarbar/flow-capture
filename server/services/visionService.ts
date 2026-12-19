@@ -32,6 +32,24 @@ interface StepContext {
   domChange?: { type: string; label: string } | null;
   fileNames?: string | null;
   pastedTextPreview?: string | null;
+  rect?: { top: number; left: number; width: number; height: number } | null;
+  viewport?: { width: number; height: number } | null;
+}
+
+/** "top right", "left side", "center of the page" — from capture geometry. */
+function positionInWords(
+  rect?: StepContext["rect"],
+  viewport?: StepContext["viewport"]
+): string | null {
+  if (!rect || !viewport || !viewport.width || !viewport.height) return null;
+  const cx = (rect.left + rect.width / 2) / viewport.width;
+  const cy = (rect.top + rect.height / 2) / viewport.height;
+  const h = cx < 1 / 3 ? "left" : cx > 2 / 3 ? "right" : "center";
+  const v = cy < 1 / 3 ? "top" : cy > 2 / 3 ? "bottom" : "middle";
+  if (h === "center" && v === "middle") return "center of the page";
+  if (h === "center") return `${v} center`;
+  if (v === "middle") return `${h} side`;
+  return `${v} ${h}`;
 }
 
 interface VisionAnalysis {
@@ -141,6 +159,8 @@ export async function analyzeStepWithVision(
     if (context.pageSection) contextLines.push(`Page section: ${context.pageSection}`);
     if (context.formContext) contextLines.push(`Form: "${context.formContext}"`);
     if (context.selector) contextLines.push(`Selector: ${context.selector}`);
+    const position = positionInWords(context.rect, context.viewport);
+    if (position) contextLines.push(`Element position on screen: ${position}`);
 
     // Special action hints
     if (context.isDragDrop) contextLines.push(`Special: This is a drag-and-drop action`);
@@ -166,7 +186,7 @@ Rules:
 1. Look at the ACTUAL screenshot — identify the app, page context, and what was interacted with
 2. Use visible UI text (button labels, field names, headings) over raw selectors
 3. Title: max 8 words, starts with action verb, uses real UI label if visible
-4. Description: 1-2 sentences, explains what was done and its purpose in the workflow
+4. Description: 1-2 sentences. The FIRST sentence is an instruction that names the element the way the reader sees it AND where it is, using the provided screen position (e.g. 'Click the blue "Save" button at the top right'). Never say "the element".
 5. stepType: classify as one of: click, input, navigation, upload, drag-drop, paste, form-submit, context-menu, keyboard, scroll, modal-open, notification, selection
 6. isSignificant: false only for trivial scrolls with no new content visible, or accidental double-clicks
 7. appName: identify the web app if visible (e.g. "Salesforce", "Shopify", "Notion", "Gmail")

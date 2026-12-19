@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { AlertCircle, ChevronLeft, ChevronRight, Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { StepAnnotator } from "@/components/StepAnnotator";
+import { StepFigure, hasStepGeometry } from "@/components/StepFigure";
 
 type EmbedGuideContent = {
   guide: {
@@ -86,14 +87,26 @@ export default function EmbedGuidePage() {
           <div className="h-full flex flex-col">
             {currentStepData.imageUrl && (
               <div className="flex-1 min-h-0 bg-muted/30 flex items-center justify-center p-4">
-                <StepAnnotator
-                  key={currentStepData.id}
-                  imageUrl={currentStepData.imageUrl}
-                  annotations={(currentStepData.metadata as any)?.annotations || []}
-                  editable={false}
-                  className="w-full h-full"
-                  imgClassName="w-full h-full object-contain rounded-md"
-                />
+                {hasStepGeometry(currentStepData.metadata) ? (
+                  <StepFigure
+                    key={currentStepData.id}
+                    imageUrl={currentStepData.imageUrl}
+                    metadata={currentStepData.metadata}
+                    stepNumber={currentStep + 1}
+                    zoom="auto"
+                    animate
+                    className="max-w-full max-h-full w-full rounded-md"
+                  />
+                ) : (
+                  <StepAnnotator
+                    key={currentStepData.id}
+                    imageUrl={currentStepData.imageUrl}
+                    annotations={(currentStepData.metadata as any)?.annotations || []}
+                    editable={false}
+                    className="w-full h-full"
+                    imgClassName="w-full h-full object-contain rounded-md"
+                  />
+                )}
               </div>
             )}
             <div className="shrink-0 p-4 bg-card border-t border-border">

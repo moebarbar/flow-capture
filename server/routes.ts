@@ -608,6 +608,8 @@ export async function registerRoutes(
             domChange: meta.domChange || null,
             fileNames: meta.fileNames || null,
             pastedTextPreview: meta.pastedTextPreview || null,
+            rect: meta.rect || null,
+            viewport: meta.viewport || null,
           }, appBaseUrl, previousStepTitles);
         });
       }

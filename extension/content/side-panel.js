@@ -1,1364 +1,541 @@
 /**
- * FlowCapture Sticky Side Editor Panel
- * 
- * Shadow DOM-isolated panel that persists across:
- * - Page navigation (traditional and SPA)
- * - Page refreshes (via content script re-injection)
- * - Tab switches (panel is part of DOM)
+ * FlowCapture Recording Widget (Product plan Phase 3b)
+ *
+ * A floating pill that grows into a step tray — replaces the old 320px
+ * full-height side panel. The page stays fully visible while recording.
+ *
+ * - Pill: brand mark, red recording dot, mm:ss timer, step count,
+ *   Pause / Undo / Stop. Draggable; position saved in chrome.storage.local.
+ * - Tray: recent step cards with geometry-overlaid thumbnails, delete on hover.
+ * - On Stop: progress card ("Uploading n of m") → success card (Open guide).
+ * - Shadow DOM host (same id as before, so screenshot-hiding keeps working);
+ *   styles live in content/widget.css, loaded into the shadow root.
+ * - Shows ONLY in tabs that are part of the recording scope.
  */
 
-(function() {
+(function () {
   if (window.__flowCaptureSidePanel) return;
   window.__flowCaptureSidePanel = true;
 
   const PANEL_HOST_ID = 'flowcapture-side-panel-host';
-  const PANEL_WIDTH = 320;
-  const COLLAPSED_WIDTH = 48;
+  const POS_KEY = 'flowcapture_widget_pos';
+  const ACCENT = '#6366f1';
 
-  const MessageTypes = {
-    GET_STATE: 'GET_STATE',
-    STATE_UPDATE: 'STATE_UPDATE',
-    TOGGLE_PANEL: 'TOGGLE_PANEL',
-    PANEL_STATE_CHANGED: 'PANEL_STATE_CHANGED',
-    AUTH_REQUIRED: 'AUTH_REQUIRED',
-    AUTH_RESTORED: 'AUTH_RESTORED'
+  let host = null;
+  let root = null; // shadow root
+  let els = {}; // cached elements
+  let port = null;
+
+  // session state
+  let state = {
+    status: 'IDLE',
+    isCapturing: false,
+    isPaused: false,
+    stepCount: 0,
+    steps: [],
+    captureStartedAt: null,
+    pausedElapsedMs: 0,
+    authExpired: false,
+    inScope: false,
+  };
+  let lastGuideUrl = null; // editor URL, remembered before the session resets
+  let timerInterval = null;
+  let trayOpen = false;
+  let successTimeout = null;
+
+  // clientStepId → small thumbnail data URL (downscaled locally; full frames
+  // are never kept here)
+  const thumbs = new Map();
+  const THUMB_LIMIT = 60;
+
+  /* ── Utilities ─────────────────────────────────────────────────────────── */
+
+  function fmtTime(ms) {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+  }
+
+  function esc(str) {
+    const d = document.createElement('div');
+    d.textContent = str ?? '';
+    return d.innerHTML;
+  }
+
+  function hostnameOf(url) {
+    try { return new URL(url).hostname; } catch { return ''; }
+  }
+
+  function pageIsDark() {
+    try {
+      const bg = getComputedStyle(document.body).backgroundColor;
+      const m = bg && bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+      if (!m) return false;
+      // relative luminance, quick form
+      const lum = (0.2126 * +m[1] + 0.7152 * +m[2] + 0.0722 * +m[3]) / 255;
+      return lum < 0.45;
+    } catch { return false; }
+  }
+
+  function send(type, data = {}) {
+    try {
+      const p = chrome.runtime.sendMessage({ type, data });
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (_) { /* extension reloaded */ }
+  }
+
+  /** Downscale a screenshot data URL to a tray thumbnail (~224px wide). */
+  async function makeThumb(dataUrl) {
+    try {
+      const blob = await (await fetch(dataUrl)).blob();
+      const bmp = await createImageBitmap(blob);
+      const scale = Math.min(1, 224 / bmp.width);
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(bmp.width * scale);
+      canvas.height = Math.round(bmp.height * scale);
+      canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
+      bmp.close();
+      return canvas.toDataURL('image/jpeg', 0.7);
+    } catch { return null; }
+  }
+
+  /* ── Markup ────────────────────────────────────────────────────────────── */
+
+  const ICONS = {
+    pause: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>',
+    play: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l11-6.5z"/></svg>',
+    undo: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-15-6.7L3 13"/></svg>',
+    stop: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
+    trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg>',
   };
 
-  let panelHost = null;
-  let shadowRoot = null;
-  let isOpen = true;
-  let isCapturing = false;
-  let stepCount = 0;
-  let port = null;
-  let listenersAttached = false;
-  let authExpired = false;
-  let captureStartTime = null;
-  let pausedElapsedTime = 0;
-  let timerInterval = null;
-  
-  const STORAGE_KEY = 'flowcapture_panel_open';
-  
-  function saveLocalState() {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({ isOpen }));
-    } catch (e) {}
-  }
-  
-  function loadLocalState() {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) {
-        const data = JSON.parse(saved);
-        if (data.isOpen !== undefined) {
-          isOpen = data.isOpen;
-        }
-      }
-    } catch (e) {}
-  }
-
-  function formatElapsedTime(totalSeconds) {
-    const minutes = Math.floor(totalSeconds / 60);
-    const seconds = totalSeconds % 60;
-    return `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
-  }
-
-  function startTimer() {
-    if (timerInterval) return;
-    if (!captureStartTime) {
-      captureStartTime = Date.now() - (pausedElapsedTime * 1000);
-    }
-    timerInterval = setInterval(updateTimerDisplay, 1000);
-    updateTimerDisplay();
-  }
-
-  function pauseTimer() {
-    if (timerInterval) {
-      clearInterval(timerInterval);
-      timerInterval = null;
-    }
-  }
-
-  function stopTimer() {
-    if (timerInterval) {
-      clearInterval(timerInterval);
-      timerInterval = null;
-    }
-    captureStartTime = null;
-    pausedElapsedTime = 0;
-    updateTimerDisplay();
-  }
-
-  function updateTimerDisplay() {
-    if (!shadowRoot) return;
-    const timerEl = shadowRoot.getElementById('elapsedTimer');
-    if (!timerEl) return;
-    
-    if (captureStartTime && isCapturing) {
-      const elapsed = Math.floor((Date.now() - captureStartTime) / 1000);
-      timerEl.textContent = formatElapsedTime(elapsed);
-      timerEl.classList.remove('hidden');
-    } else if (pausedElapsedTime > 0) {
-      timerEl.textContent = formatElapsedTime(pausedElapsedTime);
-      timerEl.classList.remove('hidden');
-    } else {
-      timerEl.textContent = '00:00';
-      timerEl.classList.add('hidden');
-    }
-  }
-
-  const PANEL_STYLES = `
-    :host {
-      all: initial;
-      position: fixed !important;
-      top: 0 !important;
-      right: 0 !important;
-      height: 100vh !important;
-      z-index: 2147483647 !important;
-      pointer-events: none !important;
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
-    }
-
-    * {
-      box-sizing: border-box;
-    }
-
-    .panel-wrapper {
-      position: relative;
-      height: 100%;
-      display: flex;
-      pointer-events: none;
-    }
-
-    .toggle-tab {
-      position: absolute;
-      left: -32px;
-      top: 50%;
-      transform: translateY(-50%);
-      width: 32px;
-      height: 80px;
-      background: #6366f1;
-      border-radius: 8px 0 0 8px;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      pointer-events: auto;
-      box-shadow: -2px 0 8px rgba(0, 0, 0, 0.15);
-    }
-
-    .toggle-tab:hover {
-      background: #4f46e5;
-    }
-
-    .toggle-tab svg {
-      width: 16px;
-      height: 16px;
-      fill: white;
-      transition: transform 0.3s;
-    }
-
-    .toggle-tab.collapsed svg {
-      transform: rotate(180deg);
-    }
-
-    .panel-container {
-      width: ${PANEL_WIDTH}px;
-      height: 100%;
-      background: #ffffff;
-      border-left: 1px solid #e5e7eb;
-      box-shadow: -4px 0 16px rgba(0, 0, 0, 0.1);
-      display: flex;
-      flex-direction: column;
-      pointer-events: auto;
-      transform: translateX(0);
-    }
-
-    .panel-container.collapsed {
-      transform: translateX(100%);
-    }
-
-    .panel-header {
-      padding: 16px;
-      background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);
-      color: white;
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      flex-shrink: 0;
-    }
-
-    .panel-logo {
-      width: 32px;
-      height: 32px;
-      background: rgba(255, 255, 255, 0.2);
-      border-radius: 8px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-
-    .panel-logo svg {
-      width: 20px;
-      height: 20px;
-      fill: white;
-    }
-
-    .panel-title {
-      font-size: 16px;
-      font-weight: 600;
-      flex: 1;
-    }
-
-    .panel-close {
-      width: 28px;
-      height: 28px;
-      background: rgba(255, 255, 255, 0.1);
-      border: none;
-      border-radius: 6px;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      transition: background 0.2s;
-    }
-
-    .panel-close:hover {
-      background: rgba(255, 255, 255, 0.2);
-    }
-
-    .panel-close svg {
-      width: 14px;
-      height: 14px;
-      fill: white;
-    }
-
-    .panel-content {
-      flex: 1;
-      overflow-y: auto;
-      padding: 16px;
-    }
-
-    .status-card {
-      background: #f9fafb;
-      border: 1px solid #e5e7eb;
-      border-radius: 12px;
-      padding: 16px;
-      margin-bottom: 16px;
-    }
-
-    .status-indicator {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      margin-bottom: 12px;
-    }
-
-    .status-dot {
-      width: 12px;
-      height: 12px;
-      border-radius: 50%;
-      background: #9ca3af;
-    }
-
-    .status-dot.capturing {
-      background: #22c55e;
-      animation: pulse 2s infinite;
-    }
-
-    .status-dot.paused {
-      background: #f59e0b;
-    }
-
-    .status-dot.auth-error {
-      background: #ef4444;
-    }
-
-    @keyframes pulse {
-      0%, 100% { opacity: 1; }
-      50% { opacity: 0.5; }
-    }
-
-    .status-text {
-      font-size: 14px;
-      font-weight: 500;
-      color: #374151;
-    }
-
-    .elapsed-timer {
-      font-size: 12px;
-      font-weight: 600;
-      color: #6366f1;
-      background: #eef2ff;
-      padding: 2px 8px;
-      border-radius: 4px;
-      margin-left: auto;
-      font-family: 'SF Mono', Monaco, 'Courier New', monospace;
-    }
-
-    .elapsed-timer.hidden {
-      display: none;
-    }
-
-    .step-counter {
-      font-size: 24px;
-      font-weight: 700;
-      color: #111827;
-      margin-bottom: 4px;
-    }
-
-    .step-label {
-      font-size: 12px;
-      color: #6b7280;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-    }
-
-    .action-buttons {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-
-    .btn {
-      padding: 12px 16px;
-      border: none;
-      border-radius: 8px;
-      font-size: 14px;
-      font-weight: 500;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 8px;
-      transition: all 0.2s;
-    }
-
-    .btn-primary {
-      background: #6366f1;
-      color: white;
-    }
-
-    .btn-primary:hover {
-      background: #4f46e5;
-    }
-
-    .btn-secondary {
-      background: #f3f4f6;
-      color: #374151;
-    }
-
-    .btn-secondary:hover {
-      background: #e5e7eb;
-    }
-
-    .btn-danger {
-      background: #fef2f2;
-      color: #dc2626;
-    }
-
-    .btn-danger:hover {
-      background: #fee2e2;
-    }
-
-    .btn svg {
-      width: 16px;
-      height: 16px;
-      fill: currentColor;
-    }
-
-    .recent-steps {
-      margin-top: 16px;
-    }
-
-    .recent-steps-title {
-      font-size: 12px;
-      font-weight: 600;
-      color: #6b7280;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-      margin-bottom: 12px;
-    }
-
-    .step-item {
-      display: flex;
-      align-items: flex-start;
-      gap: 10px;
-      padding: 10px;
-      background: #f9fafb;
-      border-radius: 8px;
-      margin-bottom: 8px;
-      border: 1px solid #e5e7eb;
-      transition: border-color 0.2s, box-shadow 0.2s;
-    }
-
-    .step-item:hover {
-      border-color: #c7d2fe;
-      box-shadow: 0 2px 4px rgba(99, 102, 241, 0.1);
-    }
-
-    .step-item.editing {
-      border-color: #6366f1;
-      box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.2);
-    }
-
-    .step-number {
-      width: 22px;
-      height: 22px;
-      background: #6366f1;
-      color: white;
-      border-radius: 50%;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 11px;
-      font-weight: 600;
-      flex-shrink: 0;
-    }
-
-    .step-screenshot {
-      width: 48px;
-      height: 36px;
-      background: #e5e7eb;
-      border-radius: 4px;
-      overflow: hidden;
-      flex-shrink: 0;
-      cursor: pointer;
-      border: 1px solid #d1d5db;
-    }
-
-    .step-screenshot img {
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-    }
-
-    .step-screenshot.no-image {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-
-    .step-screenshot.no-image svg {
-      width: 16px;
-      height: 16px;
-      fill: #9ca3af;
-    }
-
-    .step-info {
-      flex: 1;
-      min-width: 0;
-    }
-
-    .step-title {
-      font-size: 12px;
-      font-weight: 500;
-      color: #111827;
-      margin-bottom: 2px;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      cursor: pointer;
-    }
-
-    .step-title:hover {
-      color: #6366f1;
-    }
-
-    .step-title-input {
-      width: 100%;
-      font-size: 12px;
-      font-weight: 500;
-      padding: 2px 4px;
-      border: 1px solid #6366f1;
-      border-radius: 4px;
-      outline: none;
-      margin-bottom: 2px;
-    }
-
-    .step-description {
-      font-size: 10px;
-      color: #6b7280;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      margin-bottom: 2px;
-    }
-
-    .step-meta {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 9px;
-      color: #9ca3af;
-    }
-
-    .step-meta-item {
-      display: flex;
-      align-items: center;
-      gap: 3px;
-    }
-
-    .step-meta-item svg {
-      width: 10px;
-      height: 10px;
-      fill: currentColor;
-    }
-
-    .sync-status {
-      display: inline-flex;
-      align-items: center;
-      gap: 3px;
-      font-size: 9px;
-      padding: 1px 5px;
-      border-radius: 8px;
-      font-weight: 500;
-    }
-
-    .sync-status.pending {
-      background: #fef3c7;
-      color: #92400e;
-    }
-
-    .sync-status.queued {
-      background: #e0e7ff;
-      color: #3730a3;
-    }
-
-    .sync-status.uploading {
-      background: #dbeafe;
-      color: #1e40af;
-    }
-
-    .sync-status.saved {
-      background: #d1fae5;
-      color: #065f46;
-    }
-
-    .sync-status.failed {
-      background: #fee2e2;
-      color: #991b1b;
-    }
-
-    .sync-status svg {
-      width: 8px;
-      height: 8px;
-      fill: currentColor;
-    }
-
-    @keyframes spin {
-      from { transform: rotate(0deg); }
-      to { transform: rotate(360deg); }
-    }
-
-    .sync-status.uploading svg {
-      animation: spin 1s linear infinite;
-    }
-
-    .step-actions {
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      opacity: 0;
-      transition: opacity 0.2s;
-    }
-
-    .step-item:hover .step-actions {
-      opacity: 1;
-    }
-
-    .step-action-btn {
-      width: 20px;
-      height: 20px;
-      background: transparent;
-      border: none;
-      border-radius: 4px;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      color: #6b7280;
-      transition: background 0.2s, color 0.2s;
-    }
-
-    .step-action-btn:hover {
-      background: #e5e7eb;
-      color: #374151;
-    }
-
-    .step-action-btn svg {
-      width: 12px;
-      height: 12px;
-      fill: currentColor;
-    }
-
-    .screenshot-modal {
-      position: fixed;
-      top: 0;
-      left: 0;
-      right: 0;
-      bottom: 0;
-      background: rgba(0, 0, 0, 0.8);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      z-index: 2147483647;
-      cursor: pointer;
-    }
-
-    .screenshot-modal img {
-      max-width: 90%;
-      max-height: 90%;
-      border-radius: 8px;
-      box-shadow: 0 4px 24px rgba(0, 0, 0, 0.5);
-    }
-
-    .empty-state {
-      text-align: center;
-      padding: 32px 16px;
-      color: #6b7280;
-    }
-
-    .empty-state svg {
-      width: 48px;
-      height: 48px;
-      fill: #d1d5db;
-      margin-bottom: 12px;
-    }
-
-    .empty-state p {
-      font-size: 14px;
-      margin: 0;
-    }
-
-    .current-page-info {
-      background: #f3f4f6;
-      border-radius: 8px;
-      padding: 10px 12px;
-      margin-bottom: 12px;
-      border: 1px solid #e5e7eb;
-    }
-
-    .current-page-label {
-      font-size: 10px;
-      font-weight: 600;
-      color: #6b7280;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-      margin-bottom: 4px;
-    }
-
-    .current-page-url {
-      font-size: 12px;
-      color: #374151;
-      word-break: break-all;
-      display: -webkit-box;
-      -webkit-line-clamp: 2;
-      -webkit-box-orient: vertical;
-      overflow: hidden;
-    }
-
-    .current-page-title {
-      font-size: 11px;
-      color: #6b7280;
-      margin-top: 4px;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-
-    .tab-count-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      font-size: 10px;
-      background: #6366f1;
-      color: white;
-      padding: 2px 8px;
-      border-radius: 12px;
-      margin-top: 6px;
-    }
-
-    .tab-count-badge svg {
-      width: 10px;
-      height: 10px;
-      fill: currentColor;
-    }
-
-    .panel-footer {
-      padding: 12px 16px;
-      border-top: 1px solid #e5e7eb;
-      background: #f9fafb;
-      flex-shrink: 0;
-    }
-
-    .footer-text {
-      font-size: 11px;
-      color: #9ca3af;
-      text-align: center;
-    }
-  `;
-
-  const PANEL_HTML = `
-    <div class="panel-wrapper">
-      <div class="toggle-tab" id="toggleTab">
-        <svg viewBox="0 0 24 24"><path d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg>
+  const WIDGET_HTML = `
+    <div class="fc-root fc-hidden" id="fcRoot">
+      <div class="fc-tray" id="fcTray">
+        <div class="fc-tray-head">
+          <span class="fc-tray-title">Captured steps</span>
+          <span class="fc-tray-title" id="fcTrayCount"></span>
+        </div>
+        <div class="fc-steps" id="fcSteps"></div>
       </div>
-      <div class="panel-container" id="panelContainer">
-        <div class="panel-header">
-          <div class="panel-logo">
-            <svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg>
-          </div>
-          <span class="panel-title">FlowCapture</span>
-          <button class="panel-close" id="panelClose">
-            <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
-          </button>
-        </div>
-        <div class="panel-content">
-          <div class="status-card">
-            <div class="status-indicator">
-              <div class="status-dot" id="statusDot"></div>
-              <span class="status-text" id="statusText">Ready to capture</span>
-              <span class="elapsed-timer hidden" id="elapsedTimer">00:00</span>
-            </div>
-            <div class="step-counter" id="stepCounter">0</div>
-            <div class="step-label">Steps captured</div>
-          </div>
-          <div class="current-page-info" id="currentPageInfo" style="display: none;">
-            <div class="current-page-label">Current Page</div>
-            <div class="current-page-url" id="currentPageUrl"></div>
-            <div class="current-page-title" id="currentPageTitle"></div>
-            <div class="tab-count-badge" id="tabCountBadge">
-              <svg viewBox="0 0 24 24"><path d="M21 3H3c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 16H3V5h18v14z"/></svg>
-              <span id="tabCountText">1 tab</span>
-            </div>
-          </div>
-          <div class="action-buttons">
-            <button class="btn btn-primary" id="btnStartStop">
-              <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></svg>
-              <span>Start Capture</span>
-            </button>
-            <button class="btn btn-secondary" id="btnPause" style="display: none;">
-              <svg viewBox="0 0 24 24"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
-              <span>Pause</span>
-            </button>
-          </div>
-          <div class="recent-steps" id="recentSteps">
-            <div class="recent-steps-title">Recent Steps</div>
-            <div class="empty-state" id="emptyState">
-              <svg viewBox="0 0 24 24"><path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-5 14H7v-2h7v2zm3-4H7v-2h10v2zm0-4H7V7h10v2z"/></svg>
-              <p>No steps captured yet</p>
-            </div>
-            <div id="stepsList"></div>
-          </div>
-        </div>
-        <div class="panel-footer">
-          <div class="footer-text">Press Alt+Shift+R to toggle capture</div>
-        </div>
+
+      <div class="fc-pill" id="fcPill">
+        <span class="fc-brand">F</span>
+        <span class="fc-dot" id="fcDot"></span>
+        <span class="fc-timer" id="fcTimer">00:00</span>
+        <button class="fc-count" id="fcCount" title="Show captured steps">
+          <span class="fc-ripple" id="fcRipple"></span>
+          <span id="fcCountNum">0</span>
+          <span class="fc-count-label">steps</span>
+        </button>
+        <button class="fc-btn" id="fcPause" title="Pause recording">${ICONS.pause}</button>
+        <button class="fc-btn" id="fcUndo" title="Undo last step">${ICONS.undo}</button>
+        <button class="fc-btn fc-btn-stop" id="fcStop" title="Stop and save">${ICONS.stop}</button>
+      </div>
+
+      <div class="fc-card fc-hidden" id="fcProgress">
+        <div class="fc-card-title">Saving your flow…</div>
+        <div class="fc-card-sub" id="fcProgressText">Uploading steps</div>
+        <div class="fc-progress"><div class="fc-progress-bar" id="fcProgressBar"></div></div>
+      </div>
+
+      <div class="fc-card fc-hidden" id="fcDone">
+        <div class="fc-card-title">Flow captured ✓</div>
+        <div class="fc-card-sub" id="fcDoneText"></div>
+        <button class="fc-primary" id="fcOpenGuide">Open guide</button>
       </div>
     </div>
   `;
 
-  function injectPanel() {
-    loadLocalState();
-    
-    const existingHost = document.getElementById(PANEL_HOST_ID);
-    if (existingHost) {
-      panelHost = existingHost;
-      shadowRoot = panelHost.shadowRoot;
-      if (shadowRoot) {
-        updatePanelVisibility();
-        if (!listenersAttached) {
-          setupEventListeners();
-        }
-        syncWithBackground();
-        return;
-      }
-      existingHost.remove();
-      listenersAttached = false;
-    } else {
-      listenersAttached = false;
+  /* ── Injection ─────────────────────────────────────────────────────────── */
+
+  async function inject() {
+    const existing = document.getElementById(PANEL_HOST_ID);
+    if (existing) existing.remove();
+
+    host = document.createElement('div');
+    host.id = PANEL_HOST_ID;
+    host.setAttribute('data-flowcapture-panel', 'true');
+    root = host.attachShadow({ mode: 'open' });
+
+    // Styles: constructed stylesheet from content/widget.css
+    try {
+      const cssUrl = chrome.runtime.getURL('content/widget.css');
+      const cssText = await (await fetch(cssUrl)).text();
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(cssText);
+      root.adoptedStyleSheets = [sheet];
+    } catch (e) {
+      console.warn('[FlowCapture] Widget stylesheet failed to load:', e?.message);
     }
-
-    panelHost = document.createElement('div');
-    panelHost.id = PANEL_HOST_ID;
-    panelHost.setAttribute('data-flowcapture-panel', 'true');
-    
-    shadowRoot = panelHost.attachShadow({ mode: 'open' });
-
-    const styleEl = document.createElement('style');
-    styleEl.textContent = PANEL_STYLES;
-    shadowRoot.appendChild(styleEl);
 
     const container = document.createElement('div');
-    container.innerHTML = PANEL_HTML;
-    shadowRoot.appendChild(container);
+    container.innerHTML = WIDGET_HTML;
+    root.appendChild(container);
 
-    document.documentElement.appendChild(panelHost);
+    document.documentElement.appendChild(host);
 
-    setupEventListeners();
-    updatePanelVisibility();
-    syncWithBackground();
+    els = {
+      root: root.getElementById('fcRoot'),
+      tray: root.getElementById('fcTray'),
+      traySteps: root.getElementById('fcSteps'),
+      trayCount: root.getElementById('fcTrayCount'),
+      pill: root.getElementById('fcPill'),
+      dot: root.getElementById('fcDot'),
+      timer: root.getElementById('fcTimer'),
+      count: root.getElementById('fcCount'),
+      countNum: root.getElementById('fcCountNum'),
+      ripple: root.getElementById('fcRipple'),
+      pause: root.getElementById('fcPause'),
+      undo: root.getElementById('fcUndo'),
+      stop: root.getElementById('fcStop'),
+      progress: root.getElementById('fcProgress'),
+      progressText: root.getElementById('fcProgressText'),
+      progressBar: root.getElementById('fcProgressBar'),
+      done: root.getElementById('fcDone'),
+      doneText: root.getElementById('fcDoneText'),
+      openGuide: root.getElementById('fcOpenGuide'),
+    };
+
+    if (pageIsDark()) els.root.classList.add('fc-dark');
+
+    await restorePosition();
+    wireEvents();
   }
 
-  function setupEventListeners() {
-    if (listenersAttached) return;
-    listenersAttached = true;
+  /* ── Position / drag ───────────────────────────────────────────────────── */
 
-    const toggleTab = shadowRoot.getElementById('toggleTab');
-    const panelClose = shadowRoot.getElementById('panelClose');
-    const btnStartStop = shadowRoot.getElementById('btnStartStop');
-    const btnPause = shadowRoot.getElementById('btnPause');
-
-    toggleTab?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      togglePanel();
-    });
-
-    panelClose?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      togglePanel();
-    });
-
-    btnStartStop?.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      if (isCapturing) {
-        sendMessage('STOP_CAPTURE');
-      } else {
-        // Check permissions first — if not granted, show the popup instead
-        try {
-          const permRes = await chrome.runtime.sendMessage({ type: 'CHECK_PERMISSIONS' });
-          if (!permRes?.hasPermission) {
-            // Can't request permissions from content script user gesture in all browsers.
-            // Instead, open the extension popup via keyboard shortcut hint.
-            alert('FlowCapture needs site access.\nClick the FlowCapture icon in the browser toolbar to grant permissions.');
-            return;
-          }
-        } catch (e) {
-          // If message fails, proceed anyway
-        }
-        sendMessage('START_CAPTURE');
-      }
-    });
-
-    btnPause?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const isPaused = btnPause.textContent.includes('Resume');
-      sendMessage(isPaused ? 'RESUME_CAPTURE' : 'PAUSE_CAPTURE');
-    });
-  }
-
-  function togglePanel() {
-    isOpen = !isOpen;
-    updatePanelVisibility();
-    saveLocalState();
-    
-    chrome.runtime.sendMessage({
-      type: MessageTypes.PANEL_STATE_CHANGED,
-      data: { isOpen }
-    }).catch(() => {});
-  }
-
-  function updatePanelVisibility() {
-    const panelContainer = shadowRoot.getElementById('panelContainer');
-    const toggleTab = shadowRoot.getElementById('toggleTab');
-
-    if (isOpen) {
-      panelContainer?.classList.remove('collapsed');
-      toggleTab?.classList.remove('collapsed');
+  function applyPosition(pos) {
+    if (pos && typeof pos.x === 'number' && typeof pos.y === 'number') {
+      const x = Math.min(Math.max(pos.x, 8), window.innerWidth - 120);
+      const y = Math.min(Math.max(pos.y, 8), window.innerHeight - 70);
+      els.root.style.left = `${x}px`;
+      els.root.style.top = `${y}px`;
+      els.root.style.bottom = 'auto';
+      els.root.style.transform = 'none';
     } else {
-      panelContainer?.classList.add('collapsed');
-      toggleTab?.classList.add('collapsed');
+      // Default: bottom-centre
+      els.root.style.left = '50%';
+      els.root.style.bottom = '20px';
+      els.root.style.top = 'auto';
+      els.root.style.transform = 'translateX(-50%)';
     }
   }
 
-  function updateUI(state) {
-    if (!shadowRoot) return;
+  async function restorePosition() {
+    try {
+      const data = await chrome.storage.local.get(POS_KEY);
+      applyPosition(data?.[POS_KEY] || null);
+    } catch { applyPosition(null); }
+  }
 
-    isCapturing = state.isCapturing || false;
-    const isPaused = state.isPaused || false;
-    stepCount = state.stepCount || 0;
-    
-    if (state.panelOpen !== undefined) {
-      isOpen = state.panelOpen;
-      updatePanelVisibility();
-    }
+  function wireDrag() {
+    let dragging = false;
+    let offX = 0;
+    let offY = 0;
 
-    const statusDot = shadowRoot.getElementById('statusDot');
-    const statusText = shadowRoot.getElementById('statusText');
-    const stepCounter = shadowRoot.getElementById('stepCounter');
-    const btnStartStop = shadowRoot.getElementById('btnStartStop');
-    const btnPause = shadowRoot.getElementById('btnPause');
+    els.pill.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('button')) return; // buttons aren't drag handles
+      dragging = true;
+      const r = els.root.getBoundingClientRect();
+      offX = e.clientX - r.left;
+      offY = e.clientY - r.top;
+      els.pill.setPointerCapture(e.pointerId);
+    });
 
-    if (state.authExpired !== undefined) {
-      authExpired = state.authExpired;
-    }
+    els.pill.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      applyPosition({ x: e.clientX - offX, y: e.clientY - offY });
+    });
 
-    if (statusDot) {
-      statusDot.className = 'status-dot';
-      if (authExpired) {
-        statusDot.classList.add('auth-error');
-      } else if (isCapturing && !isPaused) {
-        statusDot.classList.add('capturing');
-      } else if (isPaused) {
-        statusDot.classList.add('paused');
+    els.pill.addEventListener('pointerup', (e) => {
+      if (!dragging) return;
+      dragging = false;
+      try { els.pill.releasePointerCapture(e.pointerId); } catch {}
+      const r = els.root.getBoundingClientRect();
+      try { chrome.storage.local.set({ [POS_KEY]: { x: r.left, y: r.top } }); } catch {}
+    });
+  }
+
+  /* ── Events ────────────────────────────────────────────────────────────── */
+
+  function wireEvents() {
+    wireDrag();
+
+    els.count.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setTray(!trayOpen);
+    });
+
+    els.pause.addEventListener('click', (e) => {
+      e.stopPropagation();
+      send(state.isPaused ? 'RESUME_CAPTURE' : 'PAUSE_CAPTURE');
+    });
+
+    els.undo.addEventListener('click', (e) => {
+      e.stopPropagation();
+      send('UNDO_LAST_STEP');
+    });
+
+    els.stop.addEventListener('click', (e) => {
+      e.stopPropagation();
+      send('STOP_CAPTURE');
+    });
+
+    els.openGuide.addEventListener('click', () => {
+      if (lastGuideUrl) window.open(lastGuideUrl, '_blank');
+      hideAll();
+    });
+
+    // Esc or a click on the page closes the tray
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && trayOpen) setTray(false);
+    }, true);
+    document.addEventListener('mousedown', (e) => {
+      if (trayOpen && !e.composedPath().includes(host)) setTray(false);
+    }, true);
+  }
+
+  function setTray(open) {
+    trayOpen = open;
+    els.tray.classList.toggle('fc-open', open);
+    if (open) renderSteps();
+  }
+
+  /* ── Rendering ─────────────────────────────────────────────────────────── */
+
+  function showPill() {
+    els.root.classList.remove('fc-hidden');
+    els.pill.classList.remove('fc-hidden');
+    els.progress.classList.add('fc-hidden');
+    els.done.classList.add('fc-hidden');
+  }
+
+  function showProgress() {
+    els.root.classList.remove('fc-hidden');
+    els.pill.classList.add('fc-hidden');
+    els.tray.classList.remove('fc-open');
+    trayOpen = false;
+    els.progress.classList.remove('fc-hidden');
+    els.done.classList.add('fc-hidden');
+  }
+
+  function showDone(stepCount) {
+    els.root.classList.remove('fc-hidden');
+    els.pill.classList.add('fc-hidden');
+    els.progress.classList.add('fc-hidden');
+    els.done.classList.remove('fc-hidden');
+    els.doneText.textContent = `${stepCount} step${stepCount === 1 ? '' : 's'} saved. Descriptions are being written.`;
+    clearTimeout(successTimeout);
+    successTimeout = setTimeout(hideAll, 12000);
+  }
+
+  function hideAll() {
+    els.root.classList.add('fc-hidden');
+    els.tray.classList.remove('fc-open');
+    trayOpen = false;
+  }
+
+  function startTimer() {
+    stopTimer();
+    timerInterval = setInterval(renderTimer, 1000);
+    renderTimer();
+  }
+
+  function stopTimer() {
+    if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
+  }
+
+  function renderTimer() {
+    if (!els.timer) return;
+    let ms = 0;
+    if (state.isPaused) ms = state.pausedElapsedMs || 0;
+    else if (state.captureStartedAt) ms = Date.now() - state.captureStartedAt;
+    els.timer.textContent = fmtTime(ms);
+  }
+
+  function ripple() {
+    if (!els.ripple) return;
+    els.ripple.classList.remove('fc-run');
+    // restart the one-shot animation
+    void els.ripple.offsetWidth;
+    els.ripple.classList.add('fc-run');
+  }
+
+  function renderSteps() {
+    if (!els.traySteps) return;
+    const steps = [...(state.steps || [])].sort((a, b) => b.order - a.order);
+    els.trayCount.textContent = `${state.stepCount} total`;
+    els.traySteps.innerHTML = steps.map((s) => {
+      const thumb = thumbs.get(s.clientStepId);
+      const geo = s.elementMetadata;
+      let box = '';
+      if (thumb && geo?.rect && geo?.viewport?.width) {
+        const l = (geo.rect.left / geo.viewport.width) * 100;
+        const t = (geo.rect.top / geo.viewport.height) * 100;
+        const w = (geo.rect.width / geo.viewport.width) * 100;
+        const h = (geo.rect.height / geo.viewport.height) * 100;
+        box = `<div class="fc-thumb-box" style="left:${l}%;top:${t}%;width:${w}%;height:${h}%"></div>`;
       }
-    }
+      return `
+        <div class="fc-step" data-order="${s.order}">
+          <div class="fc-thumb">
+            ${thumb ? `<img src="${thumb}" alt="">${box}` : `<div class="fc-thumb-empty">${esc(s.actionType || 'step')}</div>`}
+          </div>
+          <div class="fc-step-main">
+            <div class="fc-step-title">${esc(s.title || `Step ${s.order}`)}</div>
+            <div class="fc-step-meta">
+              <span class="fc-chip-action">${esc(s.actionType || 'click')}</span>
+              <span class="fc-host">${esc(hostnameOf(s.url))}</span>
+            </div>
+          </div>
+          <button class="fc-btn fc-step-del" data-del="${s.order}" title="Delete step">${ICONS.trash}</button>
+        </div>`;
+    }).join('') || '<div class="fc-thumb-empty" style="padding:16px">No steps yet — click around the page</div>';
 
-    if (statusText) {
-      if (authExpired) {
-        statusText.textContent = 'Re-authentication required';
-        statusText.style.color = '#ef4444';
-      } else {
-        statusText.style.color = '';
-        if (isCapturing && !isPaused) {
-          statusText.textContent = 'Recording...';
-        } else if (isPaused) {
-          statusText.textContent = 'Paused';
-        } else {
-          statusText.textContent = 'Ready to capture';
-        }
-      }
-    }
+    els.traySteps.querySelectorAll('[data-del]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        send('DELETE_STEP', { order: Number(btn.dataset.del) });
+      });
+    });
+  }
 
-    if (stepCounter) {
-      stepCounter.textContent = stepCount.toString();
-    }
+  function render() {
+    if (!els.root) return;
 
-    if (state.captureStartedAt !== undefined && state.captureStartedAt !== null) {
-      captureStartTime = state.captureStartedAt;
-    }
-    if (state.pausedElapsedMs !== undefined) {
-      pausedElapsedTime = Math.floor(state.pausedElapsedMs / 1000);
-    }
+    const active = state.isCapturing || state.isPaused;
 
-    if (isCapturing && !isPaused) {
-      startTimer();
-    } else if (isPaused) {
-      pauseTimer();
-      updateTimerDisplay();
+    if (active && state.inScope) {
+      showPill();
+      els.root.classList.toggle('fc-paused', state.isPaused);
+      els.pause.innerHTML = state.isPaused ? ICONS.play : ICONS.pause;
+      els.pause.title = state.isPaused ? 'Resume recording' : 'Pause recording';
+      els.countNum.textContent = String(state.stepCount);
+      if (trayOpen) renderSteps();
+      state.isPaused ? (stopTimer(), renderTimer()) : startTimer();
+    } else if (state.status === 'SYNCING' && state.inScope) {
+      stopTimer();
+      showProgress();
     } else {
       stopTimer();
-    }
-
-    if (btnStartStop) {
-      if (isCapturing) {
-        btnStartStop.innerHTML = `
-          <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12"/></svg>
-          <span>Stop Capture</span>
-        `;
-        btnStartStop.classList.remove('btn-primary');
-        btnStartStop.classList.add('btn-danger');
-      } else {
-        btnStartStop.innerHTML = `
-          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></svg>
-          <span>Start Capture</span>
-        `;
-        btnStartStop.classList.remove('btn-danger');
-        btnStartStop.classList.add('btn-primary');
-      }
-    }
-
-    if (btnPause) {
-      btnPause.style.display = isCapturing ? 'flex' : 'none';
-      if (isPaused) {
-        btnPause.innerHTML = `
-          <svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
-          <span>Resume</span>
-        `;
-        btnPause.classList.remove('btn-secondary');
-        btnPause.classList.add('btn-primary');
-      } else {
-        btnPause.innerHTML = `
-          <svg viewBox="0 0 24 24"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
-          <span>Pause</span>
-        `;
-        btnPause.classList.remove('btn-primary');
-        btnPause.classList.add('btn-secondary');
-      }
-    }
-
-    if (state.steps && Array.isArray(state.steps)) {
-      renderAllSteps(state.steps);
-    }
-
-    updateCurrentPageInfo(state);
-  }
-
-  function updateCurrentPageInfo(state) {
-    const currentPageInfo = shadowRoot.getElementById('currentPageInfo');
-    const currentPageUrl = shadowRoot.getElementById('currentPageUrl');
-    const currentPageTitle = shadowRoot.getElementById('currentPageTitle');
-    const tabCountText = shadowRoot.getElementById('tabCountText');
-
-    if (!currentPageInfo) return;
-
-    if (isCapturing || state.isPaused) {
-      currentPageInfo.style.display = 'block';
-      
-      const pageUrl = window.location.href;
-      const pageTitle = document.title;
-      
-      if (currentPageUrl) {
-        currentPageUrl.textContent = pageUrl;
-        currentPageUrl.title = pageUrl;
-      }
-      if (currentPageTitle) {
-        currentPageTitle.textContent = pageTitle || 'Untitled Page';
-      }
-      
-      const tabCount = state.capturedTabs?.length || 1;
-      if (tabCountText) {
-        tabCountText.textContent = `${tabCount} tab${tabCount !== 1 ? 's' : ''} tracked`;
-      }
-    } else {
-      currentPageInfo.style.display = 'none';
+      // Success card is shown by the UPLOAD flow / completion handling;
+      // otherwise hide entirely (IDLE or out-of-scope tab).
+      if (els.done.classList.contains('fc-hidden')) hideAll();
     }
   }
 
-  let stepsData = [];
+  /* ── Background wiring ─────────────────────────────────────────────────── */
 
-  function addStepToList(step) {
-    const stepsList = shadowRoot.getElementById('stepsList');
-    const emptyState = shadowRoot.getElementById('emptyState');
+  function onStateUpdate(data) {
+    const wasSyncing = state.status === 'SYNCING';
+    const wasInScope = state.inScope;
+    const prevCount = state.stepCount;
 
-    if (!stepsList) return;
+    const inScope =
+      typeof data.forTabId === 'number'
+        ? (data.capturedTabs || []).includes(data.forTabId) ||
+          (data.pendingTabs || []).includes(data.forTabId)
+        : state.inScope;
 
-    if (emptyState) {
-      emptyState.style.display = 'none';
-    }
-
-    stepsData.unshift(step);
-    if (stepsData.length > 10) stepsData.pop();
-
-    renderStep(stepsList, step, true);
-
-    while (stepsList.children.length > 5) {
-      stepsList.removeChild(stepsList.lastChild);
-    }
-  }
-
-  function renderStep(container, step, prepend = false) {
-    const stepItem = document.createElement('div');
-    stepItem.className = 'step-item';
-    stepItem.dataset.stepOrder = step.order;
-
-    const screenshotHtml = step.screenshotDataUrl || step.screenshotUrl
-      ? `<div class="step-screenshot" data-action="preview-screenshot">
-           <img src="${step.screenshotDataUrl || step.screenshotUrl}" alt="Step ${step.order}">
-         </div>`
-      : `<div class="step-screenshot no-image">
-           <svg viewBox="0 0 24 24"><path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></svg>
-         </div>`;
-
-    const title = step.title || `Step ${step.order}`;
-    const description = step.description || step.selector || '';
-    const actionType = step.actionType || 'click';
-
-    stepItem.innerHTML = `
-      <div class="step-number">${step.order}</div>
-      ${screenshotHtml}
-      <div class="step-info">
-        <div class="step-title" data-action="edit-title" title="Click to edit">${escapeHtml(title)}</div>
-        <div class="step-description">${escapeHtml(description)}</div>
-        <div class="step-meta">
-          <span class="step-meta-item">
-            <svg viewBox="0 0 24 24"><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10 10-4.5 10-10S17.5 2 12 2zm4.2 14.2L11 13V7h1.5v5.2l4.5 2.7-.8 1.3z"/></svg>
-            ${formatTime(step.timestamp)}
-          </span>
-          <span class="step-meta-item action-badge">${actionType}</span>
-          ${getSyncStatusBadge(step.syncStatus)}
-        </div>
-      </div>
-      <div class="step-actions">
-        <button class="step-action-btn" data-action="edit-title" title="Edit title">
-          <svg viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34c-.39-.39-1.02-.39-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>
-        </button>
-      </div>
-    `;
-
-    stepItem.addEventListener('click', (e) => handleStepItemClick(e, step, stepItem));
-
-    if (prepend) {
-      container.insertBefore(stepItem, container.firstChild);
-    } else {
-      container.appendChild(stepItem);
-    }
-
-    return stepItem;
-  }
-
-  function handleStepItemClick(e, step, stepItem) {
-    e.stopPropagation();
-    const action = e.target.closest('[data-action]')?.dataset.action;
-
-    switch (action) {
-      case 'edit-title':
-        startEditingTitle(step, stepItem);
-        break;
-      case 'preview-screenshot':
-        showScreenshotModal(step);
-        break;
-    }
-  }
-
-  function startEditingTitle(step, stepItem) {
-    const titleEl = stepItem.querySelector('.step-title');
-    if (!titleEl) return;
-
-    stepItem.classList.add('editing');
-    const currentTitle = step.title || `Step ${step.order}`;
-
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.className = 'step-title-input';
-    input.value = currentTitle;
-
-    titleEl.replaceWith(input);
-    input.focus();
-    input.select();
-
-    const finishEditing = (save = true) => {
-      const newTitle = input.value.trim() || `Step ${step.order}`;
-      stepItem.classList.remove('editing');
-
-      const newTitleEl = document.createElement('div');
-      newTitleEl.className = 'step-title';
-      newTitleEl.dataset.action = 'edit-title';
-      newTitleEl.title = 'Click to edit';
-      newTitleEl.textContent = newTitle;
-
-      input.replaceWith(newTitleEl);
-
-      if (save && newTitle !== currentTitle) {
-        step.title = newTitle;
-        sendMessage('STEP_UPDATED', { order: step.order, title: newTitle });
-      }
+    state = {
+      status: data.status,
+      isCapturing: !!data.isCapturing,
+      isPaused: !!data.isPaused,
+      stepCount: data.stepCount || 0,
+      steps: data.steps || [],
+      captureStartedAt: data.captureStartedAt || null,
+      pausedElapsedMs: data.pausedElapsedMs || 0,
+      authExpired: !!data.authExpired,
+      inScope,
     };
 
-    input.addEventListener('blur', () => finishEditing(true));
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        finishEditing(true);
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        finishEditing(false);
-      }
-    });
-  }
+    if (data.status === 'SYNCING' && data.apiBaseUrl && data.guideId) {
+      lastGuideUrl = `${data.apiBaseUrl}/guides/${data.guideId}/edit`;
+    }
 
-  function showScreenshotModal(step) {
-    const imgSrc = step.screenshotDataUrl || step.screenshotUrl;
-    if (!imgSrc) return;
-
-    const modal = document.createElement('div');
-    modal.className = 'screenshot-modal';
-    modal.innerHTML = `<img src="${imgSrc}" alt="Step ${step.order} screenshot">`;
-
-    modal.addEventListener('click', () => modal.remove());
-
-    shadowRoot.appendChild(modal);
-  }
-
-  function escapeHtml(str) {
-    if (!str) return '';
-    return str
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
-  }
-
-  function formatTime(timestamp) {
-    if (!timestamp) return '';
-    const date = new Date(timestamp);
-    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  }
-
-  function getSyncStatusBadge(status) {
-    if (!status) return '';
-
-    const icons = {
-      pending: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2"/></svg>',
-      queued: '<svg viewBox="0 0 24 24"><path d="M4 6h16v2H4zm0 5h16v2H4zm0 5h16v2H4z"/></svg>',
-      uploading: '<svg viewBox="0 0 24 24"><path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46C19.54 15.03 20 13.57 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74C4.46 8.97 4 10.43 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/></svg>',
-      saved: '<svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>',
-      failed: '<svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z"/></svg>'
-    };
-
-    const labels = {
-      pending: 'Pending',
-      queued: 'Queued',
-      uploading: 'Syncing',
-      saved: 'Saved',
-      failed: 'Failed'
-    };
-
-    const icon = icons[status] || '';
-    const label = labels[status] || status;
-
-    return `<span class="sync-status ${status}">${icon}${label}</span>`;
-  }
-
-  function renderAllSteps(steps) {
-    const stepsList = shadowRoot.getElementById('stepsList');
-    const emptyState = shadowRoot.getElementById('emptyState');
-
-    if (!stepsList) return;
-
-    stepsList.innerHTML = '';
-    stepsData = [...steps].reverse().slice(0, 10);
-
-    if (stepsData.length === 0) {
-      if (emptyState) emptyState.style.display = 'block';
+    // Session finished uploading → success card, ONLY in the tab that was
+    // recording (scope data is cleared by the reset, so use the prior flag).
+    if (wasSyncing && data.status === 'IDLE' && wasInScope) {
+      showDone(prevCount);
       return;
     }
 
-    if (emptyState) emptyState.style.display = 'none';
-
-    stepsData.forEach(step => renderStep(stepsList, step, false));
+    render();
   }
 
-  function sendMessage(type, data = {}) {
-    if (port) {
-      port.postMessage({ type, data });
-    } else {
-      chrome.runtime.sendMessage({ type, data }).catch(() => {});
+  function onRuntimeMessage(message) {
+    switch (message?.type) {
+      case 'STATE_UPDATE':
+        onStateUpdate(message.data || {});
+        break;
+      case 'STEP_ADDED':
+        ripple();
+        break;
+      case 'UPLOAD_PROGRESS': {
+        const d = message.data || {};
+        if (els.progressText && d.total) {
+          els.progressText.textContent = `Uploading ${Math.min(d.uploaded + d.failed, d.total)} of ${d.total} steps`;
+          els.progressBar.style.width = `${Math.round(((d.uploaded + d.failed) / d.total) * 100)}%`;
+        }
+        break;
+      }
+      case 'UPLOAD_INCOMPLETE':
+        if (els.doneText && !els.done.classList.contains('fc-hidden')) {
+          els.doneText.textContent = 'Some steps are still retrying in the background.';
+        }
+        break;
+      case 'AUTH_REQUIRED':
+        if (els.progressText) els.progressText.textContent = 'Sign in to FlowCapture to finish saving';
+        break;
+      case 'TOGGLE_PANEL':
+        setTray(!trayOpen);
+        break;
     }
   }
 
   function connectPort() {
     try {
       port = chrome.runtime.connect({ name: 'flowcapture-side-panel' });
-      
-      port.onMessage.addListener((message) => {
-        if (message.type === MessageTypes.STATE_UPDATE) {
-          updateUI(message.data);
-        }
-      });
-
+      port.onMessage.addListener((message) => onRuntimeMessage(message));
       port.onDisconnect.addListener(() => {
         port = null;
         setTimeout(connectPort, 1000);
       });
-    } catch (e) {
-      setTimeout(connectPort, 1000);
-    }
+    } catch (_) { /* extension reloaded */ }
   }
 
-  function syncWithBackground(retryCount = 0) {
-    chrome.runtime.sendMessage({ type: MessageTypes.GET_STATE })
-      .then((state) => {
-        if (state) {
-          updateUI(state);
-          saveLocalState();
-        }
-      })
-      .catch(() => {
-        if (retryCount < 3) {
-          setTimeout(() => syncWithBackground(retryCount + 1), 500 * (retryCount + 1));
-        }
-      });
-  }
+  /* ── Local thumbnail hook (called by capture-agent in the same world) ──── */
 
-  function setupNavigationObserver() {
-    const observer = new MutationObserver(() => {
-      if (!document.getElementById(PANEL_HOST_ID)) {
-        injectPanel();
+  window.__fcWidget = {
+    async onStepCaptured(step) {
+      if (!step?.clientStepId || !step.screenshotDataUrl) {
+        ripple();
+        return;
       }
-    });
-
-    observer.observe(document.documentElement, {
-      childList: true,
-      subtree: false
-    });
-
-    const originalPushState = history.pushState;
-    const originalReplaceState = history.replaceState;
-
-    history.pushState = function(...args) {
-      originalPushState.apply(this, args);
-      setTimeout(() => {
-        if (!document.getElementById(PANEL_HOST_ID)) {
-          injectPanel();
+      ripple();
+      const thumb = await makeThumb(step.screenshotDataUrl);
+      if (thumb) {
+        thumbs.set(step.clientStepId, thumb);
+        while (thumbs.size > THUMB_LIMIT) {
+          thumbs.delete(thumbs.keys().next().value);
         }
-      }, 100);
-    };
-
-    history.replaceState = function(...args) {
-      originalReplaceState.apply(this, args);
-      setTimeout(() => {
-        if (!document.getElementById(PANEL_HOST_ID)) {
-          injectPanel();
-        }
-      }, 100);
-    };
-
-    window.addEventListener('popstate', () => {
-      setTimeout(() => {
-        if (!document.getElementById(PANEL_HOST_ID)) {
-          injectPanel();
-        }
-      }, 100);
-    });
-  }
-
-  function setupMessageListener() {
-    chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-      switch (message.type) {
-        case MessageTypes.STATE_UPDATE:
-          updateUI(message.data);
-          sendResponse({ success: true });
-          break;
-        case MessageTypes.TOGGLE_PANEL:
-          togglePanel();
-          sendResponse({ success: true });
-          break;
-        case 'STEP_ADDED':
-          addStepToList(message.data);
-          sendResponse({ success: true });
-          break;
-        case MessageTypes.AUTH_REQUIRED:
-          authExpired = true;
-          updateAuthStatus();
-          sendResponse({ success: true });
-          break;
-        case MessageTypes.AUTH_RESTORED:
-          authExpired = false;
-          updateAuthStatus();
-          sendResponse({ success: true });
-          break;
+        if (trayOpen) renderSteps();
       }
-      return true;
-    });
-  }
+    },
+  };
 
-  function updateAuthStatus() {
-    if (!shadowRoot) return;
-    
-    const statusDot = shadowRoot.getElementById('statusDot');
-    const statusText = shadowRoot.getElementById('statusText');
-    
-    if (authExpired) {
-      if (statusDot) {
-        statusDot.className = 'status-dot auth-error';
-      }
-      if (statusText) {
-        statusText.textContent = 'Re-authentication required';
-        statusText.style.color = '#ef4444';
-      }
-    } else {
-      if (statusText) {
-        statusText.style.color = '';
-      }
-    }
-  }
+  /* ── Boot ──────────────────────────────────────────────────────────────── */
 
-  function init() {
-    injectPanel();
-    setupNavigationObserver();
-    setupMessageListener();
+  async function init() {
+    if (!document.documentElement) return;
+    await inject();
     connectPort();
+    chrome.runtime.onMessage.addListener((message) => { onRuntimeMessage(message); });
+    // Pull current state (handles injection mid-recording / navigation)
+    try {
+      const res = await chrome.runtime.sendMessage({ type: 'GET_STATE' });
+      if (res) onStateUpdate(res);
+    } catch (_) {}
   }
 
   if (document.readyState === 'loading') {
@@ -1366,11 +543,4 @@
   } else {
     init();
   }
-
-  window.FlowCaptureSidePanel = {
-    toggle: togglePanel,
-    updateState: updateUI,
-    addStep: addStepToList,
-    isOpen: () => isOpen
-  };
 })();

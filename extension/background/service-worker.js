@@ -106,6 +106,7 @@ class CaptureStateMachine {
   getState() {
     const recentSteps = this.state.steps.slice(-10).map(step => ({
       order: step.order,
+      clientStepId: step.clientStepId,
       actionType: step.actionType,
       title: step.title,
       description: step.description,
@@ -114,8 +115,14 @@ class CaptureStateMachine {
       timestamp: step.timestamp,
       tabId: step.tabId,
       screenshotUrl: step.screenshotUrl,
-      screenshotDataUrl: step.screenshotDataUrl,
-      syncStatus: step.syncStatus
+      // NEVER broadcast data URLs: full-frame PNGs run multiple MB each and
+      // this payload is sent on every state change. Thumbnails are rendered
+      // in-page by the widget from the step it captured locally.
+      screenshotDataUrl: null,
+      syncStatus: step.syncStatus,
+      elementMetadata: step.elementMetadata
+        ? { rect: step.elementMetadata.rect, viewport: step.elementMetadata.viewport, action: step.elementMetadata.action }
+        : null
     }));
 
     return {
@@ -130,6 +137,7 @@ class CaptureStateMachine {
       panelOpen: this.state.panelOpen,
       activeTabId: this.state.activeTabId,
       capturedTabs: Array.from(this.state.capturedTabs),
+      pendingTabs: Array.from(this.state.pendingTabs.keys()),
       tabContexts: Object.fromEntries(this.tabContexts),
       authExpired: syncManager.authExpired || false,
       captureStartedAt: this.state.captureStartedAt,
@@ -240,7 +248,11 @@ class CaptureStateMachine {
     }
     this.ports.forEach((port) => {
       try {
-        port.postMessage({ type: MessageTypes.STATE_UPDATE, data: state });
+        const senderTabId = port.sender?.tab?.id;
+        port.postMessage({
+          type: MessageTypes.STATE_UPDATE,
+          data: typeof senderTabId === 'number' ? { ...state, forTabId: senderTabId } : state,
+        });
       } catch {}
     });
     broadcastToAllTabs(MessageTypes.STATE_UPDATE, state);
@@ -429,7 +441,12 @@ chrome.runtime.onConnect.addListener((port) => {
   // freshly-restarted worker isn't told the capture stopped.
   hydrationPromise.then(() => {
     try {
-      port.postMessage({ type: MessageTypes.STATE_UPDATE, data: machine.getState() });
+      const senderTabId = port.sender?.tab?.id;
+      const state = machine.getState();
+      port.postMessage({
+        type: MessageTypes.STATE_UPDATE,
+        data: typeof senderTabId === 'number' ? { ...state, forTabId: senderTabId } : state,
+      });
     } catch { /* port already gone */ }
   });
 });
@@ -552,13 +569,34 @@ async function handleMessage(message, sender) {
     
     case MessageTypes.STEP_CAPTURED:
       return await handleStepCaptured(data, sender?.tab?.id);
-    
+
+    case 'UNDO_LAST_STEP': {
+      if (machine.state.steps.length === 0) return { success: false, error: 'No steps' };
+      const removed = machine.state.steps.pop();
+      await savePendingSteps(machine.state.steps.map(s => ({ ...s })));
+      machine.broadcastStateUpdate();
+      console.log('[FlowCapture] Undid step:', removed.order);
+      return { success: true, removedOrder: removed.order, stepCount: machine.state.steps.length };
+    }
+
+    case 'DELETE_STEP': {
+      const idx = machine.state.steps.findIndex(s => s.order === data?.order);
+      if (idx === -1) return { success: false, error: 'Step not found' };
+      machine.state.steps.splice(idx, 1);
+      await savePendingSteps(machine.state.steps.map(s => ({ ...s })));
+      machine.broadcastStateUpdate();
+      return { success: true, stepCount: machine.state.steps.length };
+    }
+
     case MessageTypes.SCREENSHOT_REQUEST:
       return await captureScreenshot(sender?.tab?.id);
     
-    case MessageTypes.GET_STATE:
-      return machine.getState();
-    
+    case MessageTypes.GET_STATE: {
+      const s = machine.getState();
+      const tid = sender?.tab?.id;
+      return typeof tid === 'number' ? { ...s, forTabId: tid } : s;
+    }
+
     case MessageTypes.NAVIGATION:
       console.log('[FlowCapture] Navigation:', data?.url);
       return { success: true };
@@ -1615,7 +1653,11 @@ async function broadcastToAllTabs(type, data = {}) {
   }
   for (const tab of tabs) {
     if (!tab.id || tab.url?.startsWith('chrome://') || tab.url?.startsWith('chrome-extension://')) continue;
-    sendToTab(tab.id, type, data); // sendToTab swallows per-tab errors
+    // STATE_UPDATE carries the receiving tab's own id so each content script
+    // can tell whether IT is in the recording scope (content scripts don't
+    // know their tab id otherwise).
+    const payload = type === MessageTypes.STATE_UPDATE ? { ...data, forTabId: tab.id } : data;
+    sendToTab(tab.id, type, payload); // sendToTab swallows per-tab errors
   }
 }
 

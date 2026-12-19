@@ -70,7 +70,8 @@
       "resources": [
         "overlay/*",
         "shared/*",
-        "tab-selector/*"
+        "tab-selector/*",
+        "content/widget.css"
       ],
       "matches": ["<all_urls>"]
     }

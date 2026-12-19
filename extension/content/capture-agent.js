@@ -95,6 +95,11 @@
   // chrome.runtime.sendMessage — which wakes the worker — so a step is never
   // lost. Never throws.
   function sendToBackground(message) {
+    // Give the in-page widget the local step (incl. the screenshot data URL it
+    // downscales for its tray thumbnail) — same isolated world, no messaging.
+    if (message?.type === MessageTypes.STEP_CAPTURED && message.data) {
+      try { window.__fcWidget?.onStepCaptured(message.data); } catch (_) {}
+    }
     if (port) {
       try {
         port.postMessage(message);
@@ -155,9 +160,21 @@
       case MessageTypes.STATE_UPDATE:
         if (message.data) {
           const wasCapturing = isCapturing;
-          isCapturing = message.data.isCapturing;
+
+          // RECORDING SCOPE: this agent runs in every tab, but only tabs that
+          // are part of the recording may capture. forTabId is this tab's own
+          // id, stamped by the background when broadcasting.
+          let nowCapturing = !!message.data.isCapturing;
+          if (nowCapturing && typeof message.data.forTabId === 'number') {
+            const inScope =
+              (message.data.capturedTabs || []).includes(message.data.forTabId) ||
+              (message.data.pendingTabs || []).includes(message.data.forTabId);
+            nowCapturing = inScope;
+          }
+
+          isCapturing = nowCapturing;
           isPaused = message.data.isPaused;
-          
+
           if (!wasCapturing && isCapturing) {
             startCapture();
           } else if (wasCapturing && !isCapturing) {

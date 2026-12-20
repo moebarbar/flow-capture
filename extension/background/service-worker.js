@@ -45,6 +45,9 @@ class CaptureStateMachine {
       panelOpen: true,
       capturedTabs: new Set(),
       pendingTabs: new Map(),
+      // Tabs where the user dismissed the widget (X). Cleared on the next
+      // explicit Start, so a dismissal never outlives the session it annoyed.
+      dismissedTabs: new Set(),
       captureStartedAt: null,
       pausedElapsedMs: 0
     };
@@ -138,6 +141,7 @@ class CaptureStateMachine {
       activeTabId: this.state.activeTabId,
       capturedTabs: Array.from(this.state.capturedTabs),
       pendingTabs: Array.from(this.state.pendingTabs.keys()),
+      dismissedTabs: Array.from(this.state.dismissedTabs),
       tabContexts: Object.fromEntries(this.tabContexts),
       authExpired: syncManager.authExpired || false,
       captureStartedAt: this.state.captureStartedAt,
@@ -151,6 +155,7 @@ class CaptureStateMachine {
     this.state.activeTabId = null;
     this.state.capturedTabs.clear();
     this.state.pendingTabs.clear();
+    this.state.dismissedTabs.clear(); // a dismissal lasts until the next Start
     this.tabContexts.clear();
     this.state.captureStartedAt = null;
     this.state.pausedElapsedMs = 0;
@@ -184,6 +189,7 @@ class CaptureStateMachine {
       panelOpen: this.state.panelOpen,
       capturedTabs: Array.from(this.state.capturedTabs),
       pendingTabs: Array.from(this.state.pendingTabs.entries()),
+      dismissedTabs: Array.from(this.state.dismissedTabs),
       tabContexts: Array.from(this.tabContexts.entries()),
     };
   }
@@ -206,6 +212,7 @@ class CaptureStateMachine {
     this.state.panelOpen = s.panelOpen ?? true;
     this.state.capturedTabs = new Set(s.capturedTabs || []);
     this.state.pendingTabs = new Map(s.pendingTabs || []);
+    this.state.dismissedTabs = new Set(s.dismissedTabs || []);
     this.tabContexts = new Map(s.tabContexts || []);
   }
   
@@ -628,8 +635,20 @@ async function handleMessage(message, sender) {
       machine.state.panelOpen = !machine.state.panelOpen;
       const targetTab = sender?.tab?.id ??
         (await chrome.tabs.query({ active: true, currentWindow: true }))[0]?.id;
-      if (targetTab) sendToTab(targetTab, 'TOGGLE_PANEL', {});
+      if (targetTab) {
+        machine.state.dismissedTabs.delete(targetTab); // explicit open overrides a dismissal
+        sendToTab(targetTab, 'TOGGLE_PANEL', {});
+      }
       return { success: true, isOpen: machine.state.panelOpen };
+    }
+
+    case 'WIDGET_DISMISSED': {
+      const tid = sender?.tab?.id;
+      if (typeof tid === 'number') {
+        machine.state.dismissedTabs.add(tid);
+        machine.broadcastStateUpdate();
+      }
+      return { success: true };
     }
     
     case 'GET_AVAILABLE_TABS':

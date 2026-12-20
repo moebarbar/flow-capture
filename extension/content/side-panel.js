@@ -42,6 +42,7 @@
   let timerInterval = null;
   let trayOpen = false;
   let successTimeout = null;
+  let dismissed = false; // user hid the widget on this tab (X); background remembers it
 
   // clientStepId → small thumbnail data URL (downscaled locally; full frames
   // are never kept here)
@@ -106,6 +107,7 @@
     undo: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-15-6.7L3 13"/></svg>',
     stop: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
     trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg>',
+    x: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>',
   };
 
   const WIDGET_HTML = `
@@ -130,6 +132,7 @@
         <button class="fc-btn" id="fcPause" title="Pause recording">${ICONS.pause}</button>
         <button class="fc-btn" id="fcUndo" title="Undo last step">${ICONS.undo}</button>
         <button class="fc-btn fc-btn-stop" id="fcStop" title="Stop and save">${ICONS.stop}</button>
+        <button class="fc-btn" id="fcClose" title="Hide widget (recording continues)">${ICONS.x}</button>
       </div>
 
       <div class="fc-card fc-hidden" id="fcProgress">
@@ -207,6 +210,7 @@
       pause: root.getElementById('fcPause'),
       undo: root.getElementById('fcUndo'),
       stop: root.getElementById('fcStop'),
+      close: root.getElementById('fcClose'),
       progress: root.getElementById('fcProgress'),
       progressText: root.getElementById('fcProgressText'),
       progressBar: root.getElementById('fcProgressBar'),
@@ -298,6 +302,15 @@
     els.stop.addEventListener('click', (e) => {
       e.stopPropagation();
       send('STOP_CAPTURE');
+    });
+
+    els.close.addEventListener('click', (e) => {
+      e.stopPropagation();
+      // Dismissal is remembered in the background (per tab) until the next
+      // explicit Start — the widget must not reappear on the next page load.
+      dismissed = true;
+      send('WIDGET_DISMISSED');
+      hideAll();
     });
 
     els.openGuide.addEventListener('click', () => {
@@ -472,13 +485,24 @@
       lastGuideUrl = `${data.apiBaseUrl}/guides/${data.guideId}/edit`;
     }
 
-    const doneCard = wasSyncing && data.status === 'IDLE' && wasInScope;
+    // Dismissal: the background remembers the X per tab until the next Start
+    if (typeof data.forTabId === 'number' && Array.isArray(data.dismissedTabs)) {
+      dismissed = data.dismissedTabs.includes(data.forTabId);
+    }
+
+    const doneCard = wasSyncing && data.status === 'IDLE' && wasInScope && !dismissed;
     const shouldShow =
+      !dismissed &&
       inScope && (state.isCapturing || state.isPaused || state.status === 'SYNCING');
 
     // Stay inert: a tab that isn't part of the recording never builds the UI.
     if (!injected && !shouldShow && !doneCard) return;
     await ensureInjected();
+
+    if (dismissed) {
+      hideAll();
+      return;
+    }
 
     // Session finished uploading → success card, ONLY in the tab that was
     // recording (scope data is cleared by the reset, so use the prior flag).
@@ -515,8 +539,13 @@
         if (els.progressText) els.progressText.textContent = 'Sign in to FlowCapture to finish saving';
         break;
       case 'TOGGLE_PANEL':
-        // Explicit user action — the one case that may build the UI on demand
-        ensureInjected().then(() => setTray(!trayOpen));
+        // Explicit user action — the one case that may build the UI on demand,
+        // and it overrides a dismissal (the background clears its flag too).
+        dismissed = false;
+        ensureInjected().then(() => {
+          render();
+          setTray(!trayOpen);
+        });
         break;
     }
   }

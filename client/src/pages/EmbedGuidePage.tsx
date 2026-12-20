@@ -14,12 +14,17 @@ type EmbedGuideContent = {
     description: string | null;
     coverImageUrl: string | null;
   };
+  branding?: {
+    logoUrl: string | null;
+    accentColor: string | null;
+  };
   steps: Array<{
     id: number;
     order: number;
     title: string | null;
     description: string | null;
     imageUrl: string | null;
+    thumbUrl?: string | null;
     actionType: string;
     metadata: any;
   }>;
@@ -68,6 +73,7 @@ export default function EmbedGuidePage() {
   const sortedSteps = [...data.steps].sort((a, b) => a.order - b.order);
   const currentStepData = sortedSteps[currentStep];
   const totalSteps = sortedSteps.length;
+  const accent = data.branding?.accentColor || "#6366f1";
 
   return (
     <div className="h-screen flex flex-col bg-background overflow-hidden">
@@ -94,7 +100,9 @@ export default function EmbedGuidePage() {
                     metadata={currentStepData.metadata}
                     stepNumber={currentStep + 1}
                     zoom="auto"
+                    accentColor={accent}
                     animate
+                    placeholderUrl={currentStepData.thumbUrl || null}
                     className="max-w-full max-h-full w-full rounded-md"
                   />
                 ) : (

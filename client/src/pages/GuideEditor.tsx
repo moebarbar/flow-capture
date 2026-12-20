@@ -534,6 +534,11 @@ export default function GuideEditor() {
     toast({ title: "Downloading HTML document..." });
   };
 
+  const handleDownloadMarkdown = () => {
+    window.open(`/api/guides/${guideId}/export/markdown`, '_blank');
+    toast({ title: "Downloading Markdown..." });
+  };
+
   const handleDownloadPdf = async () => {
     if (!guide || !steps) return;
     toast({ title: "Generating PDF..." });
@@ -1902,15 +1907,25 @@ export default function GuideEditor() {
                   <Download className="h-4 w-4 mr-2" />
                   PDF
                 </Button>
-                <Button 
-                  variant="outline" 
-                  size="sm" 
+                <Button
+                  variant="outline"
+                  size="sm"
                   onClick={handleDownloadHtml}
                   className="justify-start"
                   data-testid="button-export-html"
                 >
                   <FileText className="h-4 w-4 mr-2" />
                   Word (HTML)
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleDownloadMarkdown}
+                  className="justify-start"
+                  data-testid="button-export-markdown"
+                >
+                  <FileText className="h-4 w-4 mr-2" />
+                  Markdown
                 </Button>
               </div>
 

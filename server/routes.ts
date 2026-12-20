@@ -1231,6 +1231,46 @@ export async function registerRoutes(
     res.send(html);
   });
 
+  // Markdown export — same auth/signing rules as the HTML export; images are
+  // absolute signed URLs so the file works pasted into Notion/GitHub/etc.
+  app.get('/api/guides/:guideId/export/markdown', async (req, res) => {
+    if (!req.isAuthenticated()) return res.status(401).json({ message: "Unauthorized" });
+    const user = req.user as any;
+    const userId = user.claims.sub;
+    const guideId = Number(req.params.guideId);
+
+    const guide = await storage.getGuide(guideId);
+    if (!guide) return res.status(404).json({ message: "Guide not found" });
+
+    const canManage = await canManageGuideShare(userId, guideId);
+    if (!canManage) return res.status(403).json({ message: "Access denied" });
+
+    const steps = await storage.getStepsByGuide(guideId);
+    const sortedSteps = [...steps].sort((a, b) => a.order - b.order);
+
+    const exportBaseUrl = getAppBaseUrl(req);
+    const exportImageUrl = (step: typeof sortedSteps[number]): string | null => {
+      const raw = publicStepImage(step);
+      if (!raw) return null;
+      const signed = signObjectPath(raw, EXPORT_IMAGE_TTL_SEC);
+      return signed && signed.startsWith("/") ? `${exportBaseUrl}${signed}` : signed;
+    };
+
+    const lines: string[] = [`# ${guide.title}`, ''];
+    if (guide.description) lines.push(guide.description, '');
+    lines.push(`> ${sortedSteps.length} steps · exported from FlowCapture`, '');
+    sortedSteps.forEach((step, index) => {
+      lines.push(`## ${index + 1}. ${step.title || `Step ${index + 1}`}`, '');
+      if (step.description) lines.push(step.description, '');
+      const img = exportImageUrl(step);
+      if (img) lines.push(`![Step ${index + 1}](${img})`, '');
+    });
+
+    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${guide.title.replace(/[^a-zA-Z0-9]/g, '_')}.md"`);
+    res.send(lines.join('\n'));
+  });
+
   const allowIframe = (_req: any, res: any, next: any) => {
     res.removeHeader('X-Frame-Options');
     next();
@@ -1299,7 +1339,16 @@ export async function registerRoutes(
       }
       
       const steps = await storage.getStepsByGuide(share.flowId);
-      
+
+      let branding: { logoUrl: string | null; accentColor: string | null } | undefined;
+      try {
+        const ws = guide.workspaceId ? await storage.getWorkspace(guide.workspaceId) : undefined;
+        branding = {
+          logoUrl: signObjectPath(ws?.logoUrl ?? null),
+          accentColor: (guide as any).brandColor || ws?.primaryColor || null,
+        };
+      } catch (_) { /* branding is optional */ }
+
       res.json({
         guide: {
           id: guide.id,
@@ -1307,12 +1356,14 @@ export async function registerRoutes(
           description: guide.description,
           coverImageUrl: signObjectPath(guide.coverImageUrl),
         },
+        branding,
         steps: steps.map(s => ({
           id: s.id,
           order: s.order,
           title: s.title,
           description: s.description,
           imageUrl: signObjectPath(publicStepImage(s)),
+          thumbUrl: signObjectPath((s.metadata as any)?.images?.thumb ?? null),
           actionType: s.actionType,
           metadata: s.metadata,
         })),

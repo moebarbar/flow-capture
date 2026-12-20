@@ -1,4 +1,4 @@
-import sharp from 'sharp';
+import sharp, { type OverlayOptions } from 'sharp';
 import { db } from '../db';
 import { redactionRegions, steps } from '@shared/schema';
 import { eq } from 'drizzle-orm';
@@ -139,7 +139,7 @@ export const redactionService = {
     const { width = 0, height = 0 } = await base.metadata();
     if (!width || !height) return null;
 
-    const composites: sharp.OverlayOptions[] = [];
+    const composites: OverlayOptions[] = [];
     for (const r of regions) {
       const { left, top, width: w, height: h } = regionToPixelRect(
         { x: r.x, y: r.y, width: r.width, height: r.height }, width, height

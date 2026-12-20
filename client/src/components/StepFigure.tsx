@@ -38,6 +38,10 @@ interface StepFigureProps {
   accentColor?: string;
   /** Animate zoom + marker pulse on mount (shared viewer). */
   animate?: boolean;
+  /** Native lazy-loading for below-the-fold figures (Document mode). */
+  lazy?: boolean;
+  /** Low-res thumb shown blurred underneath until the display image loads. */
+  placeholderUrl?: string | null;
   className?: string;
   imgClassName?: string;
 }
@@ -111,6 +115,8 @@ export function StepFigure({
   zoom = "auto",
   accentColor = "#6366f1",
   animate = false,
+  lazy = false,
+  placeholderUrl = null,
   className,
   imgClassName,
 }: StepFigureProps) {
@@ -138,7 +144,12 @@ export function StepFigure({
   if (!hasGeometry) {
     return (
       <div className={cn("relative overflow-hidden", className)}>
-        <img src={imageUrl} alt="" className={cn("w-full h-full object-contain", imgClassName)} />
+        <img
+          src={imageUrl}
+          alt=""
+          loading={lazy ? "lazy" : undefined}
+          className={cn("w-full h-full object-contain", imgClassName)}
+        />
       </div>
     );
   }
@@ -183,9 +194,22 @@ export function StepFigure({
         transition={{ duration: animate ? 0.4 : 0, ease: "easeOut" }}
         style={{ transformOrigin: "50% 50%" }}
       >
+        {/* Blur-up placeholder: the 320px thumb sits underneath, blurred,
+            until the display image finishes loading */}
+        {placeholderUrl && (
+          <img
+            src={placeholderUrl}
+            alt=""
+            aria-hidden
+            className="absolute inset-0 w-full h-full"
+            style={{ filter: "blur(12px)", transform: "scale(1.04)" }}
+            draggable={false}
+          />
+        )}
         <img
           src={imageUrl}
           alt=""
+          loading={lazy ? "lazy" : undefined}
           className={cn("absolute inset-0 w-full h-full", imgClassName)}
           draggable={false}
         />

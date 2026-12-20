@@ -1,11 +1,14 @@
-import { useState, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useRoute } from "wouter";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Lock, Eye, EyeOff, AlertCircle, FileText, Loader2, Globe } from "lucide-react";
+import {
+  Lock, Eye, EyeOff, AlertCircle, FileText, Loader2, Globe,
+  Clock, List, GalleryHorizontal, ChevronLeft, ChevronRight,
+} from "lucide-react";
 import { motion } from "framer-motion";
 import { cn } from "@/lib/utils";
 import { StepAnnotator } from "@/components/StepAnnotator";
@@ -18,6 +21,17 @@ type SharedGuideInfo = {
   availableLanguages?: Array<{ code: string; name: string }>;
 };
 
+type SharedStep = {
+  id: number;
+  order: number;
+  title: string | null;
+  description: string | null;
+  imageUrl: string | null;
+  thumbUrl?: string | null;
+  actionType: string;
+  metadata: any;
+};
+
 type SharedGuideContent = {
   guide: {
     id: number;
@@ -25,45 +39,63 @@ type SharedGuideContent = {
     description: string | null;
     coverImageUrl: string | null;
   };
-  steps: Array<{
-    id: number;
-    order: number;
-    title: string | null;
-    description: string | null;
-    imageUrl: string | null;
-    actionType: string;
-    metadata: any;
-  }>;
+  branding?: {
+    logoUrl: string | null;
+    accentColor: string | null;
+  };
+  steps: SharedStep[];
   translations?: {
-    guide?: {
-      title: string;
-      description: string | null;
-    };
-    steps?: Array<{
-      stepId: number;
-      title: string | null;
-      description: string | null;
-    }>;
+    guide?: { title: string; description: string | null };
+    steps?: Array<{ stepId: number; title: string | null; description: string | null }>;
   };
 };
 
-const LANGUAGE_NAMES: Record<string, string> = {
-  en: "English",
-  es: "Spanish",
-  fr: "French",
-  de: "German",
-  pt: "Portuguese",
-  it: "Italian",
-  nl: "Dutch",
-  pl: "Polish",
-  ru: "Russian",
-  ja: "Japanese",
-  ko: "Korean",
-  zh: "Chinese",
-  ar: "Arabic",
-  hi: "Hindi",
-  tr: "Turkish",
-};
+type ViewMode = "doc" | "walk";
+
+const DEFAULT_ACCENT = "#6366f1";
+
+function StepImage({
+  step,
+  stepNumber,
+  accent,
+  animate,
+  lazy,
+}: {
+  step: SharedStep;
+  stepNumber: number;
+  accent: string;
+  animate?: boolean;
+  lazy?: boolean;
+}) {
+  if (!step.imageUrl) return null;
+  if (hasStepGeometry(step.metadata)) {
+    return (
+      <StepFigure
+        key={step.id}
+        imageUrl={step.imageUrl}
+        metadata={step.metadata}
+        stepNumber={stepNumber}
+        zoom="auto"
+        accentColor={accent}
+        animate={animate}
+        lazy={lazy}
+        placeholderUrl={step.thumbUrl || null}
+        className="w-full rounded-lg"
+      />
+    );
+  }
+  return (
+    <div className="aspect-video bg-muted relative rounded-lg overflow-hidden">
+      <StepAnnotator
+        key={step.id}
+        imageUrl={step.imageUrl}
+        annotations={(step.metadata as any)?.annotations || []}
+        editable={false}
+        imgClassName="w-full h-full object-contain"
+      />
+    </div>
+  );
+}
 
 export default function SharedGuidePage() {
   const [, params] = useRoute("/share/:token");
@@ -76,6 +108,11 @@ export default function SharedGuidePage() {
   const [guideContent, setGuideContent] = useState<SharedGuideContent | null>(null);
   const [currentStep, setCurrentStep] = useState(0);
   const [selectedLocale, setSelectedLocale] = useState<string>("en");
+  // Document mode for reading/printing (desktop default); Walkthrough for
+  // one-step-at-a-time with keyboard arrows (mobile default).
+  const [mode, setMode] = useState<ViewMode>(() =>
+    typeof window !== "undefined" && window.innerWidth < 768 ? "walk" : "doc"
+  );
 
   const { data: shareInfo, isLoading: infoLoading, isError: infoError } = useQuery<SharedGuideInfo>({
     queryKey: ['/api/share', token],
@@ -112,6 +149,35 @@ export default function SharedGuidePage() {
       setError(err.message);
     },
   });
+
+  const sortedSteps = useMemo(
+    () => (guideContent ? [...guideContent.steps].sort((a, b) => a.order - b.order) : []),
+    [guideContent]
+  );
+
+  const displayContent = useMemo(() => {
+    const translations = guideContent?.translations;
+    const getStepContent = (step: SharedStep) => {
+      const t = translations?.steps?.find(x => x.stepId === step.id);
+      return { ...step, title: t?.title || step.title, description: t?.description ?? step.description };
+    };
+    return {
+      guideTitle: translations?.guide?.title || guideContent?.guide.title || "",
+      guideDesc: translations?.guide?.description ?? guideContent?.guide.description ?? null,
+      getStepContent,
+    };
+  }, [guideContent, selectedLocale]);
+
+  // Keyboard navigation in Walkthrough mode
+  useEffect(() => {
+    if (mode !== "walk" || !guideContent) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "ArrowRight") setCurrentStep(s => Math.min(sortedSteps.length - 1, s + 1));
+      if (e.key === "ArrowLeft") setCurrentStep(s => Math.max(0, s - 1));
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [mode, guideContent, sortedSteps.length]);
 
   const handleLocaleChange = (locale: string) => {
     setSelectedLocale(locale);
@@ -167,8 +233,8 @@ export default function SharedGuidePage() {
               <FileText className="h-12 w-12 mx-auto text-primary mb-4" />
               <CardTitle>{shareInfo.title}</CardTitle>
               <CardDescription>
-                {shareInfo.requiresPassword 
-                  ? "This flow is password protected. Enter the password to view." 
+                {shareInfo.requiresPassword
+                  ? "This flow is password protected. Enter the password to view."
                   : "Click below to view this flow."}
               </CardDescription>
             </CardHeader>
@@ -204,8 +270,8 @@ export default function SharedGuidePage() {
                     </div>
                   )}
 
-                  <Button 
-                    type="submit" 
+                  <Button
+                    type="submit"
                     className="w-full"
                     disabled={!password || verifyMutation.isPending}
                     data-testid="button-verify-password"
@@ -221,8 +287,8 @@ export default function SharedGuidePage() {
                   </Button>
                 </form>
               ) : (
-                <Button 
-                  onClick={handleAccessNoPassword} 
+                <Button
+                  onClick={handleAccessNoPassword}
                   className="w-full"
                   disabled={verifyMutation.isPending}
                   data-testid="button-access-guide"
@@ -244,48 +310,34 @@ export default function SharedGuidePage() {
     );
   }
 
-  const sortedSteps = [...guideContent.steps].sort((a, b) => a.order - b.order);
+  const accent = guideContent.branding?.accentColor || DEFAULT_ACCENT;
+  const logoUrl = guideContent.branding?.logoUrl || null;
   const currentStepData = sortedSteps[currentStep];
-  
-  const displayContent = useMemo(() => {
-    const translations = guideContent.translations;
-    const guideTitle = translations?.guide?.title || guideContent.guide.title;
-    const guideDesc = translations?.guide?.description ?? guideContent.guide.description;
-    
-    const getStepContent = (step: typeof sortedSteps[0]) => {
-      const stepTranslation = translations?.steps?.find(t => t.stepId === step.id);
-      return {
-        ...step,
-        title: stepTranslation?.title || step.title,
-        description: stepTranslation?.description ?? step.description,
-      };
-    };
-    
-    return {
-      guideTitle,
-      guideDesc,
-      getStepContent,
-    };
-  }, [guideContent, selectedLocale]);
-
   const availableLanguages = shareInfo?.availableLanguages || [];
   const hasTranslations = availableLanguages.length > 0;
+  const estMinutes = Math.max(1, Math.ceil(sortedSteps.length * 0.5));
 
   return (
     <div className="min-h-screen bg-background">
       <header className="sticky top-0 z-50 bg-card border-b border-border">
         <div className="max-w-5xl mx-auto px-4 py-4 flex items-center justify-between gap-4">
-          <div className="min-w-0">
-            <h1 className="text-lg font-bold truncate" data-testid="text-guide-title">
-              {displayContent.guideTitle}
-            </h1>
-            {displayContent.guideDesc && (
-              <p className="text-sm text-muted-foreground truncate">
-                {displayContent.guideDesc}
-              </p>
+          <div className="min-w-0 flex items-center gap-3">
+            {logoUrl && (
+              <img src={logoUrl} alt="" className="h-8 w-8 rounded object-contain shrink-0" />
             )}
+            <div className="min-w-0">
+              <h1 className="text-lg font-bold truncate" data-testid="text-guide-title">
+                {displayContent.guideTitle}
+              </h1>
+              <div className="flex items-center gap-3 text-sm text-muted-foreground">
+                <span className="flex items-center gap-1 shrink-0">
+                  <Clock className="h-3.5 w-3.5" /> ~{estMinutes} min
+                </span>
+                <span className="shrink-0">{sortedSteps.length} steps</span>
+              </div>
+            </div>
           </div>
-          <div className="flex items-center gap-4 shrink-0">
+          <div className="flex items-center gap-3 shrink-0">
             {hasTranslations && (
               <Select value={selectedLocale} onValueChange={handleLocaleChange}>
                 <SelectTrigger className="w-36" data-testid="select-language">
@@ -302,103 +354,158 @@ export default function SharedGuidePage() {
                 </SelectContent>
               </Select>
             )}
-            <div className="text-sm text-muted-foreground">
-              Step {currentStep + 1} of {sortedSteps.length}
+            <div className="flex rounded-md border border-border overflow-hidden">
+              <button
+                onClick={() => setMode("doc")}
+                className={cn(
+                  "px-3 py-1.5 text-sm flex items-center gap-1.5 transition-colors",
+                  mode === "doc" ? "text-white" : "text-muted-foreground hover:bg-muted"
+                )}
+                style={mode === "doc" ? { backgroundColor: accent } : undefined}
+                title="Document view"
+                data-testid="button-mode-doc"
+              >
+                <List className="h-4 w-4" /> Doc
+              </button>
+              <button
+                onClick={() => setMode("walk")}
+                className={cn(
+                  "px-3 py-1.5 text-sm flex items-center gap-1.5 transition-colors",
+                  mode === "walk" ? "text-white" : "text-muted-foreground hover:bg-muted"
+                )}
+                style={mode === "walk" ? { backgroundColor: accent } : undefined}
+                title="Walkthrough view"
+                data-testid="button-mode-walk"
+              >
+                <GalleryHorizontal className="h-4 w-4" /> Steps
+              </button>
             </div>
           </div>
         </div>
       </header>
 
-      <main className="max-w-5xl mx-auto px-4 py-8">
-        {currentStepData && (() => {
-          const translatedStep = displayContent.getStepContent(currentStepData);
-          return (
-            <motion.div
-              key={`${currentStepData.id}-${selectedLocale}`}
-              initial={{ opacity: 0, x: 20 }}
-              animate={{ opacity: 1, x: 0 }}
-              transition={{ duration: 0.3 }}
-            >
-              <Card className="overflow-hidden">
-                {currentStepData.imageUrl && (
-                  hasStepGeometry(currentStepData.metadata) ? (
-                    <StepFigure
-                      key={currentStepData.id}
-                      imageUrl={currentStepData.imageUrl}
-                      metadata={currentStepData.metadata}
-                      stepNumber={currentStep + 1}
-                      zoom="auto"
-                      animate
-                      className="w-full"
-                    />
-                  ) : (
-                    <div className="aspect-video bg-muted relative">
-                      <StepAnnotator
-                        key={currentStepData.id}
-                        imageUrl={currentStepData.imageUrl}
-                        annotations={(currentStepData.metadata as any)?.annotations || []}
-                        editable={false}
-                        imgClassName="w-full h-full object-contain"
-                      />
+      <main className="max-w-4xl mx-auto px-4 py-8">
+        {displayContent.guideDesc && (
+          <p className="text-muted-foreground mb-8 max-w-2xl" data-testid="text-guide-desc">
+            {displayContent.guideDesc}
+          </p>
+        )}
+
+        {mode === "doc" ? (
+          /* ── Document mode: every step on one scrolling, printable page ── */
+          <div className="space-y-12">
+            {sortedSteps.map((step, index) => {
+              const t = displayContent.getStepContent(step);
+              return (
+                <section key={`${step.id}-${selectedLocale}`} className="break-inside-avoid">
+                  <div className="flex items-start gap-3 mb-4">
+                    <div
+                      className="flex items-center justify-center h-8 w-8 rounded-full text-white text-sm font-bold shrink-0"
+                      style={{ backgroundColor: accent }}
+                    >
+                      {index + 1}
                     </div>
-                  )
-                )}
-                <CardContent className="p-6">
-                  <div className="flex items-start gap-4">
-                    <div className="flex items-center justify-center h-8 w-8 rounded-full bg-primary/10 text-primary text-sm font-bold shrink-0">
-                      {currentStep + 1}
-                    </div>
-                    <div className="flex-1">
-                      <h2 className="text-xl font-semibold mb-2" data-testid={`text-step-title-${currentStepData.id}`}>
-                        {translatedStep.title || `Step ${currentStep + 1}`}
+                    <div className="min-w-0">
+                      <h2 className="text-lg font-semibold" data-testid={`text-step-title-${step.id}`}>
+                        {t.title || `Step ${index + 1}`}
                       </h2>
-                      {translatedStep.description && (
-                        <p className="text-muted-foreground" data-testid={`text-step-desc-${currentStepData.id}`}>
-                          {translatedStep.description}
+                      {t.description && (
+                        <p className="text-muted-foreground text-sm mt-1" data-testid={`text-step-desc-${step.id}`}>
+                          {t.description}
                         </p>
                       )}
                     </div>
                   </div>
-                </CardContent>
-              </Card>
-            </motion.div>
-          );
-        })()}
-
-        <div className="flex items-center justify-between mt-8 gap-4">
-          <Button
-            variant="outline"
-            onClick={() => setCurrentStep(Math.max(0, currentStep - 1))}
-            disabled={currentStep === 0}
-            data-testid="button-prev-step"
-          >
-            Previous
-          </Button>
-
-          <div className="flex gap-1 flex-wrap justify-center">
-            {sortedSteps.map((step, index) => (
-              <button
-                key={step.id}
-                onClick={() => setCurrentStep(index)}
-                className={cn(
-                  "h-2 rounded-full transition-all",
-                  currentStep === index 
-                    ? "w-6 bg-primary" 
-                    : "w-2 bg-muted-foreground/30 hover:bg-muted-foreground/50"
-                )}
-                data-testid={`button-step-dot-${index}`}
-              />
-            ))}
+                  <StepImage
+                    step={step}
+                    stepNumber={index + 1}
+                    accent={accent}
+                    lazy={index > 1}
+                  />
+                </section>
+              );
+            })}
           </div>
+        ) : (
+          /* ── Walkthrough mode: one step at a time, arrow keys navigate ── */
+          <>
+            {currentStepData && (() => {
+              const t = displayContent.getStepContent(currentStepData);
+              return (
+                <motion.div
+                  key={`${currentStepData.id}-${selectedLocale}`}
+                  initial={{ opacity: 0, x: 20 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  transition={{ duration: 0.3 }}
+                >
+                  <Card className="overflow-hidden">
+                    <StepImage
+                      step={currentStepData}
+                      stepNumber={currentStep + 1}
+                      accent={accent}
+                      animate
+                    />
+                    <CardContent className="p-6">
+                      <div className="flex items-start gap-4">
+                        <div
+                          className="flex items-center justify-center h-8 w-8 rounded-full text-white text-sm font-bold shrink-0"
+                          style={{ backgroundColor: accent }}
+                        >
+                          {currentStep + 1}
+                        </div>
+                        <div className="flex-1">
+                          <h2 className="text-xl font-semibold mb-2" data-testid={`text-step-title-${currentStepData.id}`}>
+                            {t.title || `Step ${currentStep + 1}`}
+                          </h2>
+                          {t.description && (
+                            <p className="text-muted-foreground" data-testid={`text-step-desc-${currentStepData.id}`}>
+                              {t.description}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    </CardContent>
+                  </Card>
+                </motion.div>
+              );
+            })()}
 
-          <Button
-            onClick={() => setCurrentStep(Math.min(sortedSteps.length - 1, currentStep + 1))}
-            disabled={currentStep === sortedSteps.length - 1}
-            data-testid="button-next-step"
-          >
-            Next
-          </Button>
-        </div>
+            <div className="flex items-center justify-between mt-8 gap-4">
+              <Button
+                variant="outline"
+                onClick={() => setCurrentStep(Math.max(0, currentStep - 1))}
+                disabled={currentStep === 0}
+                data-testid="button-prev-step"
+              >
+                <ChevronLeft className="h-4 w-4 mr-1" /> Previous
+              </Button>
+
+              <div className="flex gap-1 flex-wrap justify-center">
+                {sortedSteps.map((step, index) => (
+                  <button
+                    key={step.id}
+                    onClick={() => setCurrentStep(index)}
+                    className={cn("h-2 rounded-full transition-all", currentStep !== index && "w-2 bg-muted-foreground/30 hover:bg-muted-foreground/50")}
+                    style={currentStep === index ? { width: 24, backgroundColor: accent } : undefined}
+                    data-testid={`button-step-dot-${index}`}
+                  />
+                ))}
+              </div>
+
+              <Button
+                onClick={() => setCurrentStep(Math.min(sortedSteps.length - 1, currentStep + 1))}
+                disabled={currentStep === sortedSteps.length - 1}
+                style={{ backgroundColor: accent }}
+                data-testid="button-next-step"
+              >
+                Next <ChevronRight className="h-4 w-4 ml-1" />
+              </Button>
+            </div>
+            <p className="text-center text-xs text-muted-foreground mt-3">
+              Tip: use ← → arrow keys
+            </p>
+          </>
+        )}
       </main>
     </div>
   );

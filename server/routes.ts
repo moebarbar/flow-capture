@@ -1125,6 +1125,17 @@ export async function registerRoutes(
         }
       }
       
+      // Workspace branding: the shared page should look like the customer's,
+      // not like FlowCapture's.
+      let branding: { logoUrl: string | null; accentColor: string | null } | undefined;
+      try {
+        const ws = guide.workspaceId ? await storage.getWorkspace(guide.workspaceId) : undefined;
+        branding = {
+          logoUrl: signObjectPath(ws?.logoUrl ?? null),
+          accentColor: (guide as any).brandColor || ws?.primaryColor || null,
+        };
+      } catch (_) { /* branding is optional */ }
+
       res.json({
         guide: {
           id: guide.id,
@@ -1132,12 +1143,15 @@ export async function registerRoutes(
           description: guide.description,
           coverImageUrl: signObjectPath(guide.coverImageUrl),
         },
+        branding,
         steps: steps.map(s => ({
           id: s.id,
           order: s.order,
           title: s.title,
           description: s.description,
           imageUrl: signObjectPath(publicStepImage(s)),
+          // 320px thumb for blur-up placeholders in the viewer
+          thumbUrl: signObjectPath((s.metadata as any)?.images?.thumb ?? null),
           actionType: s.actionType,
           metadata: s.metadata,
         })),

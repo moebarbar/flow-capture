@@ -4,7 +4,7 @@
  */
 
 import { MessageTypes, PortNames, CaptureStates, WebAppMessageTypes } from '../shared/messages.js';
-import { saveSession, clearSession, savePendingSteps, getPendingSteps, clearPendingSteps } from '../shared/storage.js';
+import { saveSession, getSession, clearSession, savePendingSteps, getPendingSteps, clearPendingSteps } from '../shared/storage.js';
 import { syncManager, SyncStatus } from './sync-manager.js';
 
 // The extension token is a bearer credential; it must only ever be sent to a
@@ -253,6 +253,12 @@ class CaptureStateMachine {
     } else {
       saveSession(this.serialize()).catch(() => {});
     }
+    // Extension pages (the popup) have no tab and no port: reach them via
+    // runtime messaging so their step counter/pause state stays live.
+    try {
+      const p = chrome.runtime.sendMessage({ type: MessageTypes.STATE_UPDATE, data: state });
+      if (p && typeof p.catch === 'function') p.catch(() => {}); // no receiver open — fine
+    } catch (_) {}
     this.ports.forEach((port) => {
       try {
         const senderTabId = port.sender?.tab?.id;
@@ -272,6 +278,13 @@ class CaptureStateMachine {
     step.syncStatus = 'pending';
     this.state.steps.push(step);
     return step;
+  }
+
+  // After an undo/delete, close the order gap so the uploaded guide is 1..n
+  // and the next default title ("Step N") matches its real position.
+  renumberSteps() {
+    this.state.steps.forEach((s, i) => { s.order = i + 1; });
+    this.state.stepCounter = this.state.steps.length;
   }
 }
 
@@ -335,22 +348,23 @@ chrome.runtime.onInstalled.addListener((details) => {
 
 chrome.commands.onCommand.addListener(async (command) => {
   console.log('[FlowCapture] Command received:', command);
-  
+  await hydrationPromise;
+
   if (command === 'toggle-capture') {
     const state = machine.getState();
-    
-    if (state.isCapturing) {
-      await handleStopCapture();
+
+    if (state.isCapturing || state.isPaused) {
+      await stopCapture();
     } else {
-      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (activeTab?.id) {
-        await handleStartCapture({ tabId: activeTab.id });
-      }
+      // A keyboard start has no session (guide/workspace/token) — send the
+      // user to the app, where the Start flow configures one properly.
+      await chrome.tabs.create({ url: `${machine.state.apiBaseUrl || DEFAULT_API_ORIGIN}/dashboard` });
     }
   }
 });
 
 chrome.tabs.onActivated.addListener(async (activeInfo) => {
+  await hydrationPromise; // state isn't trustworthy until the session is restored
   if (machine.state.status !== CaptureStates.CAPTURING && machine.state.status !== CaptureStates.PAUSED) return;
 
   const tabId = activeInfo.tabId;
@@ -374,7 +388,8 @@ chrome.tabs.onActivated.addListener(async (activeInfo) => {
 // Follow tabs OPENED FROM a recorded tab (target=_blank, window.open): they are
 // part of the user's flow. The onUpdated 'complete' listener injects into them
 // because they're marked pending here. Unrelated new tabs are ignored.
-chrome.tabs.onCreated.addListener((tab) => {
+chrome.tabs.onCreated.addListener(async (tab) => {
+  await hydrationPromise;
   if (machine.state.status !== CaptureStates.CAPTURING) return;
   const openerId = tab.openerTabId;
   if (!openerId) return;
@@ -384,6 +399,7 @@ chrome.tabs.onCreated.addListener((tab) => {
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  await hydrationPromise;
   if (machine.state.status !== CaptureStates.CAPTURING) return;
   if (changeInfo.status !== 'complete') return;
   
@@ -422,7 +438,8 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   }
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => {
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  await hydrationPromise;
   if (machine.state.pendingTabs.has(tabId)) {
     machine.state.pendingTabs.delete(tabId);
     console.log('[FlowCapture] Pending tab removed:', tabId);
@@ -527,9 +544,12 @@ async function handlePortMessage(port, message) {
       case MessageTypes.READY_FOR_CAPTURE:
         response = await handleReadyForCapture(data, port.sender?.tab?.id);
         break;
-      case MessageTypes.GET_STATE:
-        response = machine.getState();
+      case MessageTypes.GET_STATE: {
+        const s = machine.getState();
+        const tid = port.sender?.tab?.id;
+        response = typeof tid === 'number' ? { ...s, forTabId: tid } : s;
         break;
+      }
       default:
         response = await handleMessage({ type, data }, port.sender);
     }
@@ -580,6 +600,7 @@ async function handleMessage(message, sender) {
     case 'UNDO_LAST_STEP': {
       if (machine.state.steps.length === 0) return { success: false, error: 'No steps' };
       const removed = machine.state.steps.pop();
+      machine.renumberSteps();
       await savePendingSteps(machine.state.steps.map(s => ({ ...s })));
       machine.broadcastStateUpdate();
       console.log('[FlowCapture] Undid step:', removed.order);
@@ -590,6 +611,7 @@ async function handleMessage(message, sender) {
       const idx = machine.state.steps.findIndex(s => s.order === data?.order);
       if (idx === -1) return { success: false, error: 'Step not found' };
       machine.state.steps.splice(idx, 1);
+      machine.renumberSteps();
       await savePendingSteps(machine.state.steps.map(s => ({ ...s })));
       machine.broadcastStateUpdate();
       return { success: true, stepCount: machine.state.steps.length };
@@ -892,14 +914,22 @@ async function handleExternalMessage(message, sender) {
       }
     
     case 'STOP_CAPTURE_SESSION':
+      // Same trust bar as START: an untrusted page must not be able to kill a
+      // recording or read its contents.
+      if (!senderTrusted) return { success: false, error: 'Untrusted origin' };
       return await stopCapture();
-    
+
     case 'GET_CAPTURE_STATUS':
+      if (!senderTrusted) return { success: false, error: 'Untrusted origin' };
       return machine.getState();
-    
+
     case 'PING':
-      return { 
-        pong: true, 
+      if (!senderTrusted) {
+        // Allow presence detection only — no session contents.
+        return { pong: true, version: chrome.runtime.getManifest().version };
+      }
+      return {
+        pong: true,
         version: chrome.runtime.getManifest().version,
         ...machine.getState()
       };
@@ -1004,6 +1034,17 @@ async function startCapture(config = {}) {
 }
 
 async function stopCapture() {
+  // Let tabs commit a still-being-typed input WHILE we're still CAPTURING —
+  // the step must land before the snapshot below, or handleStepCaptured
+  // rejects it ('Not capturing') and the last typed field is lost.
+  if (machine.state.status === CaptureStates.CAPTURING || machine.state.status === CaptureStates.PAUSED) {
+    const flushTargets = Array.from(machine.state.capturedTabs);
+    await Promise.all(flushTargets.map((tabId) => Promise.race([
+      chrome.tabs.sendMessage(tabId, { type: MessageTypes.FLUSH_PENDING_INPUT }).catch(() => null),
+      new Promise((resolve) => setTimeout(resolve, 1500)),
+    ])));
+  }
+
   const steps = [...machine.state.steps];
   const guideId = machine.state.guideId;
   const apiBaseUrl = machine.state.apiBaseUrl;

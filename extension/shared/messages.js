@@ -9,6 +9,8 @@ export const MessageTypes = {
   STOP_CAPTURE: 'STOP_CAPTURE',
   PAUSE_CAPTURE: 'PAUSE_CAPTURE',
   RESUME_CAPTURE: 'RESUME_CAPTURE',
+  // Stop-time: commit any in-progress input step before the SW snapshots steps
+  FLUSH_PENDING_INPUT: 'FLUSH_PENDING_INPUT',
   
   // Step events
   STEP_CAPTURED: 'STEP_CAPTURED',

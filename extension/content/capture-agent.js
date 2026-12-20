@@ -472,9 +472,11 @@
     const landmarkTag = landmark ? landmark.tagName.toLowerCase() : null;
     const landmarkRole = landmark ? (landmark.getAttribute('role') || landmarkTag) : null;
     const landmarkLabel = landmark
-      ? (landmark.getAttribute('aria-label') || landmark.getAttribute('aria-labelledby')
-          ? document.getElementById(landmark.getAttribute('aria-labelledby'))?.textContent?.trim()
-          : null) || null
+      ? (landmark.getAttribute('aria-label')
+          || (landmark.getAttribute('aria-labelledby')
+            ? document.getElementById(landmark.getAttribute('aria-labelledby'))?.textContent?.trim()
+            : null)
+          || null)
       : null;
 
     // Find nearest heading for section context (h1-h6 before this element)
@@ -1289,10 +1291,11 @@
     }
   }
 
-  async function commitPendingInput() {
+  async function commitPendingInput(opts = {}) {
     const pending = pendingInputField;
     pendingInputField = null;
     if (!pending) return;
+    pending.awaitAck = !!opts.awaitAck;
     const element = pending.element;
     if (!element || !element.isConnected) return;
 
@@ -1347,7 +1350,14 @@
       window.FlowCaptureOverlay.addCapturedStep(step);
     }
 
-    sendToBackground({ type: MessageTypes.STEP_CAPTURED, data: step });
+    if (pending.awaitAck) {
+      // Stop-time flush: the SW is waiting on our response before it snapshots
+      // the step list, so the step must be ACKNOWLEDGED, not just posted.
+      try { window.__fcWidget?.onStepCaptured(step); } catch (_) {}
+      try { await chrome.runtime.sendMessage({ type: MessageTypes.STEP_CAPTURED, data: step }); } catch (_) {}
+    } else {
+      sendToBackground({ type: MessageTypes.STEP_CAPTURED, data: step });
+    }
   }
 
   async function handleKeyDown(event) {
@@ -1357,8 +1367,10 @@
     const key = event.key;
     const target = event.target;
 
-    // Enter on a form element = form submission
-    if (key === 'Enter' && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'BUTTON')) {
+    // Enter on a form element = form submission. TEXTAREA is excluded: Enter
+    // there inserts a newline, it doesn't submit — treating it as a submit
+    // produced bogus "Submit form" steps and split one input into several.
+    if (key === 'Enter' && (target.tagName === 'INPUT' || target.tagName === 'BUTTON')) {
       // Commit the in-progress input step FIRST so steps stay in action order
       if (pendingInputField && pendingInputField.element === target) {
         await commitPendingInput();
@@ -1832,35 +1844,12 @@
     return _origHandleClick(event);
   };
 
-  // ─── iframe bridging ──────────────────────────────────────────────────────────
-  // Content scripts run in iframes too (all_frames: false in manifest, but we can
-  // listen for postMessage from child frames to capture steps happening in iframes).
-  function setupIframeBridge() {
-    window.addEventListener('message', (event) => {
-      if (!isCapturing || isPaused) return;
-      if (event.data?.type !== 'FLOWCAPTURE_IFRAME_STEP') return;
-      // Forward iframe steps to the service worker
-      const step = event.data.step;
-      if (!step) return;
-      sendToBackground({ type: MessageTypes.STEP_CAPTURED, data: step });
-    });
-
-    // Also emit our own steps to parent window (if we're in an iframe)
-    if (window !== window.top) {
-      const _origSend = function(step) {
-        try { window.parent.postMessage({ type: 'FLOWCAPTURE_IFRAME_STEP', step }, '*'); } catch (_) {}
-      };
-      // Patch the step emission functions to also forward to parent
-      const origPortPost = port ? port.postMessage.bind(port) : null;
-      if (port) {
-        const origPost = port.postMessage.bind(port);
-        port.postMessage = function(msg) {
-          if (msg?.type === MessageTypes.STEP_CAPTURED) _origSend(msg.data);
-          return origPost(msg);
-        };
-      }
-    }
-  }
+  // ─── iframe bridging: REMOVED ─────────────────────────────────────────────
+  // The old bridge accepted FLOWCAPTURE_IFRAME_STEP postMessages from ANY
+  // origin and forwarded them as real steps — any embedded third-party iframe
+  // (ad, widget) could inject forged steps (including attacker screenshots)
+  // into the user's guide. Its sender half was dead anyway: the manifest uses
+  // all_frames: false, so this script never runs inside iframes.
 
   function setupEventListeners() {
     document.addEventListener('mouseover', handleMouseOver, true);
@@ -1924,6 +1913,14 @@
           stopCapture();
           sendResponse({ success: true });
           break;
+        case MessageTypes.FLUSH_PENDING_INPUT:
+          // SW is about to snapshot steps; commit any in-progress input and
+          // only respond once the step is acknowledged.
+          (async () => {
+            try { await commitPendingInput({ awaitAck: true }); } catch (_) {}
+            sendResponse({ success: true });
+          })();
+          return true;
         case MessageTypes.PAUSE_CAPTURE:
           isPaused = true;
           sendResponse({ success: true });
@@ -1978,12 +1975,19 @@
     setupEventListeners();
     setupMessageListener();
     setupNavigationListeners();
-    setupIframeBridge();
     connectPort();
 
     try {
       const state = await chrome.runtime.sendMessage({ type: MessageTypes.GET_STATE });
-      if (state?.isCapturing) {
+      // RECORDING SCOPE: activate only when THIS tab is part of the recording
+      // (same check as the STATE_UPDATE handler). Without it, every tab opened
+      // during a capture started hover-highlighting and burning screenshot
+      // budget on unrelated pages.
+      const inScope = typeof state?.forTabId === 'number' && (
+        (state.capturedTabs || []).includes(state.forTabId) ||
+        (state.pendingTabs || []).includes(state.forTabId)
+      );
+      if (state?.isCapturing && inScope) {
         startCapture();
       }
     } catch (e) {}

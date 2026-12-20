@@ -61,7 +61,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         tabItem.dataset.testid = `tab-item-${tab.id}`;
 
         const favicon = tab.favIconUrl
-          ? `<img src="${escapeHtml(tab.favIconUrl)}" class="tab-favicon" onerror="this.style.display='none'"/>`
+          ? `<img src="${escapeHtml(tab.favIconUrl)}" class="tab-favicon"/>`
           : '<div class="tab-favicon-placeholder"></div>';
 
         tabItem.innerHTML = `
@@ -72,6 +72,12 @@ document.addEventListener('DOMContentLoaded', async () => {
           </div>
           ${tab.active ? '<span class="tab-active-badge">Active</span>' : ''}
         `;
+
+        // Extension-page CSP blocks inline onerror handlers; hide broken favicons here
+        const faviconImg = tabItem.querySelector('img.tab-favicon');
+        if (faviconImg) {
+          faviconImg.addEventListener('error', () => { faviconImg.style.display = 'none'; });
+        }
 
         tabItem.addEventListener('click', () => selectTabAndStartCapture(tab.id));
         tabList.appendChild(tabItem);

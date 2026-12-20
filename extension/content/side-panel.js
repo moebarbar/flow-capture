@@ -28,7 +28,7 @@
 
   // session state
   let state = {
-    status: 'IDLE',
+    status: 'idle',
     isCapturing: false,
     isPaused: false,
     stepCount: 0,
@@ -445,7 +445,7 @@
       els.countNum.textContent = String(state.stepCount);
       if (trayOpen) renderSteps();
       state.isPaused ? (stopTimer(), renderTimer()) : startTimer();
-    } else if (state.status === 'SYNCING' && state.inScope) {
+    } else if (state.status === 'syncing' && state.inScope) {
       stopTimer();
       showProgress();
     } else {
@@ -459,7 +459,7 @@
   /* ── Background wiring ─────────────────────────────────────────────────── */
 
   async function onStateUpdate(data) {
-    const wasSyncing = state.status === 'SYNCING';
+    const wasSyncing = state.status === 'syncing';
     const wasInScope = state.inScope;
     const prevCount = state.stepCount;
 
@@ -481,7 +481,7 @@
       inScope,
     };
 
-    if (data.status === 'SYNCING' && data.apiBaseUrl && data.guideId) {
+    if (data.status === 'syncing' && data.apiBaseUrl && data.guideId) {
       lastGuideUrl = `${data.apiBaseUrl}/guides/${data.guideId}/edit`;
     }
 
@@ -490,10 +490,10 @@
       dismissed = data.dismissedTabs.includes(data.forTabId);
     }
 
-    const doneCard = wasSyncing && data.status === 'IDLE' && wasInScope && !dismissed;
+    const doneCard = wasSyncing && data.status === 'idle' && wasInScope && !dismissed;
     const shouldShow =
       !dismissed &&
-      inScope && (state.isCapturing || state.isPaused || state.status === 'SYNCING');
+      inScope && (state.isCapturing || state.isPaused || state.status === 'syncing');
 
     // Stay inert: a tab that isn't part of the recording never builds the UI.
     if (!injected && !shouldShow && !doneCard) return;

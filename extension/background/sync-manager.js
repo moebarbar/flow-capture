@@ -168,6 +168,10 @@ class SyncManager {
 
     const queueItem = {
       stepId,
+      // Pin the guide at enqueue time: a leftover offline item must upload to
+      // the guide it was captured for, never to whatever guide is configured
+      // when the queue finally drains (e.g. the user's NEXT recording).
+      guideId: this.guideId,
       step: this.prepareStepPayload(step),
       screenshotDataUrl: step.screenshotDataUrl,
       screenshotUrl: step.screenshotUrl, // Already-uploaded URL (if available)
@@ -265,6 +269,14 @@ class SyncManager {
         this.syncedStepIds.add(item.stepId);
         this.retryAttempts.delete(item.stepId);
       } else {
+        // A permanent HTTP error (400/404/413...) will fail identically every
+        // time — retrying it just delays the rest of the queue.
+        const errorType = result.status === 'rejected' ? result.reason?.errorType : undefined;
+        if (errorType === 'permanent') {
+          console.error('[SyncManager] Permanent error, not retrying step:', item.stepId);
+          this.updateStepStatus(item.step, SyncStatus.FAILED);
+          return;
+        }
         const attempts = (this.retryAttempts.get(item.stepId) || 0) + 1;
         this.retryAttempts.set(item.stepId, attempts);
 
@@ -307,8 +319,9 @@ class SyncManager {
         imageUrl
       };
 
+      const targetGuideId = item.guideId ?? this.guideId;
       const response = await this.fetchWithTimeout(
-        `${this.apiBaseUrl}/api/guides/${this.guideId}/steps`,
+        `${this.apiBaseUrl}/api/guides/${targetGuideId}/steps`,
         this.buildFetchOptions({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -343,7 +356,10 @@ class SyncManager {
           this.onAuthRequired();
         }
         this.scheduleAuthCheck();
-      } else if (error.isNetworkError || error.errorType === 'transient') {
+      } else if (error.isNetworkError) {
+        // Only a real network failure means "offline". A server 5xx is the
+        // server's problem — going offline on it froze the whole queue
+        // (including the stop-time flush) behind the 10s health probe.
         this.isOnline = false;
         this.scheduleOnlineCheck();
       }
@@ -640,7 +656,7 @@ class SyncManager {
       
       try {
         const response = await this.fetchWithTimeout(
-          `${this.apiBaseUrl}/api/user`,
+          `${this.apiBaseUrl}/api/auth/user`,
           this.buildFetchOptions({ method: 'GET' }),
           5000
         );

@@ -540,14 +540,21 @@ export default function GuideEditor() {
   };
 
   const handleCopyRichText = async () => {
+    if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) {
+      toast({ title: "Copying isn't supported in this browser — use the HTML export", variant: "destructive" });
+      return;
+    }
     try {
-      const res = await fetch(`/api/guides/${guideId}/export/html`);
-      if (!res.ok) throw new Error("Export failed");
-      const html = await res.text();
-      // text/html so Docs/Notion/Word paste formatted steps with images
+      // ClipboardItem is constructed SYNCHRONOUSLY with Promise values:
+      // Safari revokes the user-gesture permission across an awaited fetch,
+      // so `await fetch(...); clipboard.write(...)` always failed there.
+      const htmlBlob = fetch(`/api/guides/${guideId}/export/html`).then(async (res) => {
+        if (!res.ok) throw new Error("Export failed");
+        return new Blob([await res.text()], { type: "text/html" });
+      });
       await navigator.clipboard.write([
         new ClipboardItem({
-          "text/html": new Blob([html], { type: "text/html" }),
+          "text/html": htmlBlob,
           "text/plain": new Blob([guide?.title || "Guide"], { type: "text/plain" }),
         }),
       ]);
@@ -1400,15 +1407,37 @@ export default function GuideEditor() {
                   <>
                     {!isAnnotating && hasStepGeometry(selectedStep.metadata) ? (
                       <>
-                        <StepFigure
-                          key={selectedStep.id}
-                          imageUrl={stepDisplayUrl(selectedStep) || selectedStep.imageUrl}
-                          metadata={selectedStep.metadata}
-                          stepNumber={sortedSteps.findIndex(s => s.id === selectedStep.id) + 1}
-                          zoom={figureZoom}
-                          className="w-full h-full"
-                          imgClassName="object-contain bg-gray-900"
-                        />
+                        {/* The figure must keep the CAPTURE viewport's aspect
+                            ratio inside this 16:9 box — stretching it to fill
+                            offsets the spotlight/marker from the element.
+                            The wrapper letterboxes at the correct ratio. */}
+                        {(() => {
+                          const g = selectedStep.metadata as any;
+                          const fvw = g?.viewport?.width || 16;
+                          const fvh = g?.viewport?.height || 9;
+                          const wide = fvw / fvh >= 16 / 9;
+                          return (
+                            <div className="absolute inset-0 bg-gray-900 flex items-center justify-center">
+                              <div
+                                className="relative"
+                                style={{
+                                  aspectRatio: `${fvw} / ${fvh}`,
+                                  width: wide ? "100%" : "auto",
+                                  height: wide ? "auto" : "100%",
+                                }}
+                              >
+                                <StepFigure
+                                  key={selectedStep.id}
+                                  imageUrl={stepDisplayUrl(selectedStep) || selectedStep.imageUrl}
+                                  metadata={selectedStep.metadata}
+                                  stepNumber={sortedSteps.findIndex(s => s.id === selectedStep.id) + 1}
+                                  zoom={figureZoom}
+                                  className="w-full h-full"
+                                />
+                              </div>
+                            </div>
+                          );
+                        })()}
                         {/* Zoom control: Off / Auto / Tight */}
                         <div className="absolute top-3 right-3 z-30 flex rounded-md overflow-hidden border border-white/20 bg-black/50 backdrop-blur-sm text-xs">
                           {(["off", "auto", "tight"] as const).map(mode => (

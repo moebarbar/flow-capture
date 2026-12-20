@@ -94,17 +94,36 @@ export default function EmbedGuidePage() {
             {currentStepData.imageUrl && (
               <div className="flex-1 min-h-0 bg-muted/30 flex items-center justify-center p-4">
                 {hasStepGeometry(currentStepData.metadata) ? (
-                  <StepFigure
-                    key={currentStepData.id}
-                    imageUrl={currentStepData.imageUrl}
-                    metadata={currentStepData.metadata}
-                    stepNumber={currentStep + 1}
-                    zoom="auto"
-                    accentColor={accent}
-                    animate
-                    placeholderUrl={currentStepData.thumbUrl || null}
-                    className="max-w-full max-h-full w-full rounded-md"
-                  />
+                  /* Wrapper keeps the capture viewport's aspect ratio when the
+                     iframe is short — a bare max-h clamp squashed the image */
+                  (() => {
+                    const g = currentStepData.metadata as any;
+                    const fvw = g?.viewport?.width || 16;
+                    const fvh = g?.viewport?.height || 9;
+                    return (
+                      <div
+                        className="relative max-w-full max-h-full"
+                        style={{
+                          aspectRatio: `${fvw} / ${fvh}`,
+                          width: "100%",
+                          // if 100% width would overflow the height, shrink
+                          maxWidth: `calc((100vh - 140px) * ${fvw / fvh})`,
+                        }}
+                      >
+                        <StepFigure
+                          key={currentStepData.id}
+                          imageUrl={currentStepData.imageUrl}
+                          metadata={currentStepData.metadata}
+                          stepNumber={currentStep + 1}
+                          zoom="auto"
+                          accentColor={accent}
+                          animate
+                          placeholderUrl={currentStepData.thumbUrl || null}
+                          className="w-full h-full rounded-md"
+                        />
+                      </div>
+                    );
+                  })()
                 ) : (
                   <StepAnnotator
                     key={currentStepData.id}

@@ -1,7 +1,7 @@
 import sharp, { type OverlayOptions } from 'sharp';
 import { db } from '../db';
 import { redactionRegions, steps } from '@shared/schema';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { anthropic, isAnthropicConfigured } from '../lib/anthropic';
 import { models } from '../config';
 import { parseModelJson } from '../lib/modelJson';
@@ -119,7 +119,9 @@ export const redactionService = {
     // No enabled regions → drop any previously baked redaction
     if (regions.length === 0) {
       if (meta.redactedImageUrl) {
-        await db.update(steps).set({ metadata: { ...meta, redactedImageUrl: null, redactionHash: null } }).where(eq(steps.id, stepId));
+        await db.update(steps)
+          .set({ metadata: sql`COALESCE(${steps.metadata}, '{}'::jsonb) || ${JSON.stringify({ redactedImageUrl: null, redactionHash: null })}::jsonb` as any })
+          .where(eq(steps.id, stepId));
       }
       return null;
     }
@@ -182,8 +184,10 @@ export const redactionService = {
       redactedUrl = `data:image/png;base64,${outBuffer.toString('base64')}`;
     }
 
+    // Atomic jsonb merge: concurrent derivative/vision writers must not be
+    // clobbered, and this write must not be lost to theirs.
     await db.update(steps)
-      .set({ metadata: { ...meta, redactedImageUrl: redactedUrl, redactionHash: hash } })
+      .set({ metadata: sql`COALESCE(${steps.metadata}, '{}'::jsonb) || ${JSON.stringify({ redactedImageUrl: redactedUrl, redactionHash: hash })}::jsonb` as any })
       .where(eq(steps.id, stepId));
 
     return redactedUrl;

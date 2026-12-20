@@ -179,7 +179,15 @@ export function registerAuthRoutes(app: Express): void {
   });
 
   // Email/Password Logout (works for both auth methods)
-  app.post("/api/auth/logout", (req, res) => {
+  app.post("/api/auth/logout", async (req, res) => {
+    // Revoke extension bearer tokens too — the documented contract is that
+    // logout invalidates them (token_version bump), not just the session.
+    const userId = (req.user as any)?.claims?.sub;
+    if (userId) {
+      try { await authStorage.incrementTokenVersion(userId); } catch (e) {
+        console.error("Logout token revocation failed:", e);
+      }
+    }
     req.logout((err: any) => {
       if (err) {
         console.error("Logout error:", err);

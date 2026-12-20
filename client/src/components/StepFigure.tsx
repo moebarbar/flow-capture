@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import { cn } from "@/lib/utils";
 
@@ -120,6 +120,7 @@ export function StepFigure({
   className,
   imgClassName,
 }: StepFigureProps) {
+  const [displayLoaded, setDisplayLoaded] = useState(false);
   const geo: StepFigureGeometry = metadata || {};
   const rect = geo.rect && geo.rect.width > 0 ? geo.rect : null;
   const viewport =
@@ -195,8 +196,9 @@ export function StepFigure({
         style={{ transformOrigin: "50% 50%" }}
       >
         {/* Blur-up placeholder: the 320px thumb sits underneath, blurred,
-            until the display image finishes loading */}
-        {placeholderUrl && (
+            until the display image finishes loading — then it unmounts so it
+            can't show through and doesn't hold an extra decoded bitmap */}
+        {placeholderUrl && !displayLoaded && (
           <img
             src={placeholderUrl}
             alt=""
@@ -210,6 +212,7 @@ export function StepFigure({
           src={imageUrl}
           alt=""
           loading={lazy ? "lazy" : undefined}
+          onLoad={() => setDisplayLoaded(true)}
           className={cn("absolute inset-0 w-full h-full", imgClassName)}
           draggable={false}
         />

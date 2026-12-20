@@ -109,6 +109,7 @@ export function registerObjectStorageRoutes(
     }
 
     // serveObject handles both R2 (S3) and GCS, and writes its own error status.
-    await objectStorageService.serveObject(req.path, res, 86400);
+    // Signed requests may be publicly cached; session-authorized ones must not.
+    await objectStorageService.serveObject(req.path, res, 86400, signedOk);
   });
 }

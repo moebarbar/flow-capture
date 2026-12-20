@@ -139,7 +139,7 @@ export const s3Storage = {
   },
 
   /** Stream an object to an Express response (server-proxied read). */
-  async serveObject(objectPath: string, res: Response, cacheTtlSec = 86400): Promise<void> {
+  async serveObject(objectPath: string, res: Response, cacheTtlSec = 86400, isPublic = true): Promise<void> {
     const key = keyFromObjectPath(objectPath);
     if (!key) {
       res.status(404).json({ error: "Object not found" });
@@ -153,7 +153,8 @@ export const s3Storage = {
         ...(obj.ContentLength != null ? { "Content-Length": String(obj.ContentLength) } : {}),
         "X-Content-Type-Options": "nosniff",
         "Content-Disposition": inline ? "inline" : "attachment",
-        "Cache-Control": `public, max-age=${cacheTtlSec}`,
+        // Session-authorized reads must not land in shared caches/CDNs
+        "Cache-Control": `${isPublic ? "public" : "private"}, max-age=${cacheTtlSec}`,
       });
       const body = obj.Body as any;
       body.on?.("error", (err: Error) => {

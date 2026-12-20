@@ -2,7 +2,7 @@ import { anthropic } from "../lib/anthropic";
 import { models } from "../config";
 import { db } from "../db";
 import { steps, guides } from "@shared/schema";
-import { eq, asc } from "drizzle-orm";
+import { eq, asc, sql } from "drizzle-orm";
 
 interface StepSummary {
   id: number;
@@ -106,6 +106,7 @@ Return ONLY valid JSON — no markdown, no code fences:
     const currentTitle = guide[0].title || '';
     const isGenericTitle = currentTitle.startsWith('Captured Workflow') ||
       currentTitle.startsWith('New Guide') ||
+      currentTitle.startsWith('Untitled Flow') || // default title from start-capture
       currentTitle.trim() === '';
 
     await db.update(guides)
@@ -121,10 +122,11 @@ Return ONLY valid JSON — no markdown, no code fences:
       for (const stepId of result.trivialStepIds) {
         const step = allSteps.find(s => s.id === stepId);
         if (!step) continue;
-        const existingMeta = (step.metadata as any) || {};
+        // Atomic jsonb merge — a read-modify-write here raced the vision and
+        // derivative writers and could wipe their keys (project rule).
         await db.update(steps)
           .set({
-            metadata: { ...existingMeta, isTrivial: true } as any,
+            metadata: sql`COALESCE(${steps.metadata}, '{}'::jsonb) || ${JSON.stringify({ isTrivial: true })}::jsonb` as any,
           })
           .where(eq(steps.id, stepId));
       }

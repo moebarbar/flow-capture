@@ -345,8 +345,8 @@ export class ObjectStorageService {
    * Stream an object to an Express response. Works for both R2 (S3) and GCS,
    * so callers don't deal with backend-specific file objects.
    */
-  async serveObject(objectPath: string, res: Response, cacheTtlSec = 86400): Promise<void> {
-    if (isS3Configured()) return s3Storage.serveObject(objectPath, res, cacheTtlSec);
+  async serveObject(objectPath: string, res: Response, cacheTtlSec = 86400, isPublic = true): Promise<void> {
+    if (isS3Configured()) return s3Storage.serveObject(objectPath, res, cacheTtlSec, isPublic);
     try {
       const file = await this.getObjectEntityFile(objectPath);
       await this.downloadObject(file, res, cacheTtlSec);

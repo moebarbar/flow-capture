@@ -3,6 +3,12 @@
  * Implements actual API connections for all supported third-party integrations
  */
 
+// User-supplied destinations (Slack/Teams webhook URLs, Jira/Confluence
+// domains) must go through safeFetch: it resolves DNS and refuses private /
+// internal addresses, so a workspace admin can't aim the server at the
+// Coolify API, cloud metadata, or anything else on the inside network.
+import { safeFetch } from "../lib/ssrf";
+
 export interface Guide {
   id: number;
   title: string;
@@ -51,7 +57,7 @@ class SlackProvider implements IntegrationProvider {
 
     try {
       // Send a test message to validate the webhook
-      const response = await fetch(webhookUrl, {
+      const response = await safeFetch(webhookUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -117,7 +123,7 @@ class SlackProvider implements IntegrationProvider {
     };
 
     try {
-      const response = await fetch(webhookUrl, {
+      const response = await safeFetch(webhookUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -169,7 +175,7 @@ class MicrosoftTeamsProvider implements IntegrationProvider {
 
     try {
       // Send a test message to validate the webhook
-      const response = await fetch(webhookUrl, {
+      const response = await safeFetch(webhookUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -234,7 +240,7 @@ class MicrosoftTeamsProvider implements IntegrationProvider {
     };
 
     try {
-      const response = await fetch(webhookUrl, {
+      const response = await safeFetch(webhookUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -399,7 +405,7 @@ class JiraProvider implements IntegrationProvider {
 
     try {
       const auth = Buffer.from(`${email}:${apiToken}`).toString('base64');
-      const response = await fetch(`https://${domain}/rest/api/3/myself`, {
+      const response = await safeFetch(`https://${domain}/rest/api/3/myself`, {
         method: 'GET',
         headers: {
           'Authorization': `Basic ${auth}`,
@@ -436,7 +442,7 @@ class JiraProvider implements IntegrationProvider {
     const auth = Buffer.from(`${email}:${apiToken}`).toString('base64');
 
     try {
-      const response = await fetch(`https://${domain}/rest/api/3/issue`, {
+      const response = await safeFetch(`https://${domain}/rest/api/3/issue`, {
         method: 'POST',
         headers: {
           'Authorization': `Basic ${auth}`,
@@ -496,7 +502,7 @@ class ConfluenceProvider implements IntegrationProvider {
 
     try {
       const auth = Buffer.from(`${email}:${apiToken}`).toString('base64');
-      const response = await fetch(`https://${domain}/wiki/rest/api/user/current`, {
+      const response = await safeFetch(`https://${domain}/wiki/rest/api/user/current`, {
         method: 'GET',
         headers: {
           'Authorization': `Basic ${auth}`,
@@ -532,7 +538,7 @@ class ConfluenceProvider implements IntegrationProvider {
     const auth = Buffer.from(`${email}:${apiToken}`).toString('base64');
 
     try {
-      const response = await fetch(`https://${domain}/wiki/rest/api/content`, {
+      const response = await safeFetch(`https://${domain}/wiki/rest/api/content`, {
         method: 'POST',
         headers: {
           'Authorization': `Basic ${auth}`,

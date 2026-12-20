@@ -134,7 +134,9 @@ export const api = {
     update: {
       method: 'PUT' as const,
       path: '/api/guides/:id',
-      input: insertGuideSchema.partial(),
+      // workspaceId/createdById are set at creation and must not be writable:
+      // accepting them let an editor move guides into other tenants' workspaces
+      input: insertGuideSchema.partial().omit({ workspaceId: true, createdById: true }),
       responses: {
         200: z.custom<typeof guides.$inferSelect>(),
         400: errorSchemas.validation,

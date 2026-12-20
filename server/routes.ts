@@ -5,9 +5,8 @@ import { api } from "@shared/routes";
 import { z } from "zod";
 import { setupAuth, registerAuthRoutes, createExtensionToken, issueExtensionToken, isAuthenticated } from "./replit_integrations/auth";
 import { registerObjectStorageRoutes } from "./replit_integrations/object_storage";
-import { registerChatRoutes } from "./replit_integrations/chat";
-import { registerImageRoutes } from "./replit_integrations/image";
 import { anthropic } from "./lib/anthropic";
+import { parseModelJson } from "./lib/modelJson";
 import { analyzeStepWithVision } from "./services/visionService";
 import { runGuideIntelligence } from "./services/guideIntelligenceService";
 import { stripeService } from "./stripeService";
@@ -48,7 +47,13 @@ export async function registerRoutes(
   // embed surfaces, which are meant to be iframed by third parties. Applied to
   // both API responses and the SPA HTML (served by the catch-all).
   app.use((req, res, next) => {
-    const framable = req.path.includes('/embed') || req.path.startsWith('/api/embed');
+    // Exact prefixes only — a substring match ('includes') also made arbitrary
+    // SPA paths like /dashboard/embedx framable (clickjacking with a session).
+    const framable =
+      req.path.startsWith('/embed/') ||
+      req.path.startsWith('/api/embed/') ||
+      req.path.startsWith('/help/embed/') ||
+      /^\/api\/kb\/articles\/[^/]+\/embed$/.test(req.path);
     if (framable) {
       res.setHeader('Content-Security-Policy', "frame-ancestors *");
     } else {
@@ -88,6 +93,17 @@ export async function registerRoutes(
     standardHeaders: true,
     legacyHeaders: false,
   });
+
+  // Share-password verification: bcrypt guessing must be throttled hard —
+  // the global 100/min limit allowed ~144k guesses/day/IP.
+  const shareVerifyLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 10,
+    message: { message: "Too many attempts, please try again later" },
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+  app.use('/api/share/:token/verify', shareVerifyLimiter);
 
   // Apply rate limiting to sensitive auth endpoints
   app.use('/api/auth/login', authLimiter);
@@ -155,10 +171,54 @@ export async function registerRoutes(
     return m?.redactedImageUrl || m?.images?.display || s.imageUrl;
   }
 
+  /**
+   * Metadata served to ANONYMOUS viewers (share/embed). Captured metadata also
+   * carries typed values, innerText, pasted text, selectors and object keys —
+   * a raw passthrough would hand all of that to anyone with the link and
+   * defeat redaction via its own sidecar data. Whitelist what the viewer draws.
+   */
+  function publicStepMetadata(s: { metadata: unknown }) {
+    const m = (s.metadata as any) || {};
+    const redacted = !!m.redactedImageUrl;
+    return {
+      rect: m.rect ?? null,
+      viewport: m.viewport ?? null,
+      scroll: m.scroll ?? null,
+      clickPoint: m.clickPoint ?? null,
+      action: m.action ?? null,
+      capturedAt: m.capturedAt ?? null,
+      // The typed-value chip is part of the instruction — but if the author
+      // redacted this step, the text must not leak around the burned pixels.
+      value: redacted ? null : (typeof m.value === 'string' ? m.value : null),
+      annotations: Array.isArray(m.annotations) ? m.annotations : [],
+    };
+  }
+
+  /** Thumb for public blur-up — derived from the UNREDACTED original, so a
+   *  redacted step must not expose it. */
+  function publicStepThumb(s: { metadata: unknown }): string | null {
+    const m = (s.metadata as any) || {};
+    if (m.redactedImageUrl) return null;
+    return m.images?.thumb ?? null;
+  }
+
+  /** Escape user content interpolated into generated HTML (exports, KB
+   *  conversion). Step titles come from CAPTURED WEB PAGES — treat as hostile. */
+  function escapeHtml(v: unknown): string {
+    return String(v ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
   // Setup other integrations
   registerObjectStorageRoutes(app, { canReadObject: canReadObjectPath });
-  registerChatRoutes(app);
-  registerImageRoutes(app);
+  // Replit scaffold chat/image routes intentionally NOT registered: they had
+  // no auth, global (cross-user) conversation storage, and proxied OpenAI at
+  // our cost. No client code calls them. Re-add only with isAuthenticated +
+  // per-user scoping.
 
   // === EXTENSION API ENDPOINTS ===
   
@@ -471,6 +531,46 @@ export async function registerRoutes(
     }
   });
 
+  // Extension fallback: create a guide inside a workspace. The extension calls
+  // this with a bearer token when START_CAPTURE_SESSION arrives without a
+  // guideId, so it needs the session-or-bearer middleware, not inline session auth.
+  app.post('/api/workspaces/:workspaceId/guides', isAuthenticated, async (req: any, res) => {
+    const userId = req.user.claims.sub;
+    const workspaceId = Number(req.params.workspaceId);
+    if (!Number.isFinite(workspaceId)) return res.status(400).json({ message: "Invalid workspace id" });
+
+    try {
+      if (!await canAccessWorkspace(userId, workspaceId)) {
+        return res.status(403).json({ message: "Access denied" });
+      }
+      const guide = await storage.createGuide({
+        title: typeof req.body?.title === 'string' && req.body.title.trim() ? req.body.title.slice(0, 200) : 'Untitled Flow',
+        description: '',
+        workspaceId,
+        createdById: userId,
+      });
+      res.status(201).json(guide);
+    } catch (err) {
+      console.error('[workspace guides create] Error:', err);
+      res.status(500).json({ message: "Failed to create guide" });
+    }
+  });
+
+  // Extension token refresh: the extension exchanges a live web session for a
+  // fresh bearer token (session-only on purpose — a bearer must not mint more
+  // bearers, or revocation via token_version would be meaningless).
+  app.post('/api/auth/extension-token', async (req, res) => {
+    if (!req.isAuthenticated()) return res.status(401).json({ message: "Unauthorized" });
+    const user = req.user as any;
+    try {
+      const token = await issueExtensionToken(user.claims.sub);
+      res.json({ token });
+    } catch (err) {
+      console.error('[extension-token] Error:', err);
+      res.status(500).json({ message: "Failed to issue token" });
+    }
+  });
+
   app.get(api.guides.get.path, async (req, res) => {
     if (!req.isAuthenticated()) return res.status(401).json({ message: "Unauthorized" });
     const user = req.user as any;
@@ -551,6 +651,14 @@ export async function registerRoutes(
     try {
       // Validate request body (flowId is omitted from input schema)
       const input = api.steps.create.input.parse(req.body);
+      // Server-owned metadata keys are produced here (derivatives, redaction);
+      // a client must not be able to pre-seed them with arbitrary object keys.
+      if (input.metadata && typeof input.metadata === 'object') {
+        const m = input.metadata as Record<string, any>;
+        delete m.images;
+        delete m.redactedImageUrl;
+        delete m.redactionHash;
+      }
       // Merge flowId from URL parameter
       const stepData = { ...input, flowId: guideId };
       const step = await storage.createStep(stepData);
@@ -636,8 +744,54 @@ export async function registerRoutes(
         return res.status(403).json({ message: "Access denied" });
       }
 
-      const input = api.steps.update.input.parse(req.body);
+      const input = api.steps.update.input.parse(req.body) as Record<string, any>;
+
+      const imageChanged =
+        typeof input.imageUrl === 'string' && input.imageUrl !== existing.imageUrl;
+
+      if (input.metadata !== undefined || imageChanged) {
+        const existingMeta = (existing.metadata as any) || {};
+        const clientMeta = (input.metadata as any) ?? existingMeta;
+        // Server-owned keys: derivatives, redaction output and capture
+        // geometry are produced here, never accepted from the client (a
+        // client-supplied redactedImageUrl/images could point public pages at
+        // arbitrary object keys).
+        const serverOwned = {
+          images: existingMeta.images,
+          redactedImageUrl: existingMeta.redactedImageUrl,
+          redactionHash: existingMeta.redactionHash,
+        };
+        let nextMeta: Record<string, any> = { ...clientMeta, ...serverOwned };
+        if (imageChanged) {
+          // New screenshot (Replace/Beautify): old derivatives, redaction and
+          // capture geometry describe the OLD pixels — drop them, or every
+          // viewer keeps serving the stale display/thumb forever.
+          delete nextMeta.images;
+          delete nextMeta.redactedImageUrl;
+          delete nextMeta.redactionHash;
+          delete nextMeta.rect;
+          delete nextMeta.viewport;
+          delete nextMeta.scroll;
+          delete nextMeta.clickPoint;
+          delete nextMeta.capturedAt;
+        }
+        input.metadata = nextMeta;
+      }
+
       const step = await storage.updateStep(stepId, input);
+
+      if (imageChanged && typeof input.imageUrl === 'string' && input.imageUrl.startsWith('/objects/')) {
+        // Regenerate display/thumb derivatives for the replacement image
+        setImmediate(async () => {
+          try {
+            const { generateStepDerivatives } = await import("./services/derivativeService");
+            await generateStepDerivatives(stepId, input.imageUrl as string);
+          } catch (e) {
+            console.error('[steps.update] derivative regeneration failed:', e);
+          }
+        });
+      }
+
       res.json(step);
     } catch (err) {
       if (err instanceof z.ZodError) {
@@ -1129,10 +1283,16 @@ export async function registerRoutes(
       // not like FlowCapture's.
       let branding: { logoUrl: string | null; accentColor: string | null } | undefined;
       try {
-        const ws = guide.workspaceId ? await storage.getWorkspace(guide.workspaceId) : undefined;
+        const [ws, wsSettings] = guide.workspaceId
+          ? await Promise.all([
+              storage.getWorkspace(guide.workspaceId),
+              storage.getWorkspaceSettings(guide.workspaceId),
+            ])
+          : [undefined, undefined];
         branding = {
           logoUrl: signObjectPath(ws?.logoUrl ?? null),
-          accentColor: (guide as any).brandColor || ws?.primaryColor || null,
+          // brand_color lives on workspace_settings (there is no per-guide column)
+          accentColor: wsSettings?.brandColor || ws?.primaryColor || null,
         };
       } catch (_) { /* branding is optional */ }
 
@@ -1151,9 +1311,9 @@ export async function registerRoutes(
           description: s.description,
           imageUrl: signObjectPath(publicStepImage(s)),
           // 320px thumb for blur-up placeholders in the viewer
-          thumbUrl: signObjectPath((s.metadata as any)?.images?.thumb ?? null),
+          thumbUrl: signObjectPath(publicStepThumb(s)),
           actionType: s.actionType,
-          metadata: s.metadata,
+          metadata: publicStepMetadata(s),
         })),
         translations,
       });
@@ -1195,7 +1355,7 @@ export async function registerRoutes(
 <html>
 <head>
   <meta charset="UTF-8">
-  <title>${guide.title}</title>
+  <title>${escapeHtml(guide.title)}</title>
   <style>
     body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 800px; margin: 0 auto; padding: 40px 20px; color: #333; }
     h1 { color: #1a1a1a; border-bottom: 2px solid #eee; padding-bottom: 16px; }
@@ -1210,17 +1370,17 @@ export async function registerRoutes(
   </style>
 </head>
 <body>
-  <h1>${guide.title}</h1>
-  ${guide.description ? `<p class="description">${guide.description}</p>` : ''}
-  
+  <h1>${escapeHtml(guide.title)}</h1>
+  ${guide.description ? `<p class="description">${escapeHtml(guide.description)}</p>` : ''}
+
   ${sortedSteps.map((step, index) => `
   <div class="step">
     <div class="step-header">
       <div class="step-number">${index + 1}</div>
-      <h2 class="step-title">${step.title || `Step ${index + 1}`}</h2>
+      <h2 class="step-title">${escapeHtml(step.title || `Step ${index + 1}`)}</h2>
     </div>
-    ${step.description ? `<p class="step-description">${step.description}</p>` : ''}
-    ${exportImageUrl(step) ? `<img class="step-image" src="${exportImageUrl(step)}" alt="${step.title || 'Step screenshot'}" />` : ''}
+    ${step.description ? `<p class="step-description">${escapeHtml(step.description)}</p>` : ''}
+    ${exportImageUrl(step) ? `<img class="step-image" src="${escapeHtml(exportImageUrl(step))}" alt="${escapeHtml(step.title || 'Step screenshot')}" />` : ''}
   </div>
   `).join('')}
 </body>
@@ -1342,10 +1502,16 @@ export async function registerRoutes(
 
       let branding: { logoUrl: string | null; accentColor: string | null } | undefined;
       try {
-        const ws = guide.workspaceId ? await storage.getWorkspace(guide.workspaceId) : undefined;
+        const [ws, wsSettings] = guide.workspaceId
+          ? await Promise.all([
+              storage.getWorkspace(guide.workspaceId),
+              storage.getWorkspaceSettings(guide.workspaceId),
+            ])
+          : [undefined, undefined];
         branding = {
           logoUrl: signObjectPath(ws?.logoUrl ?? null),
-          accentColor: (guide as any).brandColor || ws?.primaryColor || null,
+          // brand_color lives on workspace_settings (there is no per-guide column)
+          accentColor: wsSettings?.brandColor || ws?.primaryColor || null,
         };
       } catch (_) { /* branding is optional */ }
 
@@ -1363,9 +1529,9 @@ export async function registerRoutes(
           title: s.title,
           description: s.description,
           imageUrl: signObjectPath(publicStepImage(s)),
-          thumbUrl: signObjectPath((s.metadata as any)?.images?.thumb ?? null),
+          thumbUrl: signObjectPath(publicStepThumb(s)),
           actionType: s.actionType,
-          metadata: s.metadata,
+          metadata: publicStepMetadata(s),
         })),
       });
     } catch (error) {
@@ -1529,6 +1695,12 @@ Write a clear, accurate description for this step.`
       } else if (typeof imageUrl === "string" && imageUrl.startsWith("/objects/")) {
         // Our own stored object: Claude can't fetch a relative (and now
         // authenticated) path — read it straight from the bucket instead.
+        // Same ownership rule as serving the object: without it, any logged-in
+        // user could have the model read other tenants' screenshots by key.
+        const user = req.user as any;
+        if (!await canReadObjectPath(user.claims.sub, imageUrl)) {
+          return res.status(403).json({ message: "Access denied" });
+        }
         const { objectStorageService } = await import("./replit_integrations/object_storage");
         const { sniffMediaType } = await import("./services/visionService");
         const buf = await objectStorageService.readObjectBuffer(imageUrl);
@@ -1578,7 +1750,9 @@ Return ONLY valid JSON with no extra text: { "title": "...", "description": "...
       });
 
       const content = completion.content[0].type === 'text' ? completion.content[0].text : null;
-      const analysis = content ? JSON.parse(content) : { title: "Complete this step", description: "Follow the action shown in the screenshot.", highlights: [] };
+      // parseModelJson strips code fences — raw JSON.parse lost the analysis
+      // whenever the model wrapped its answer in ```json
+      const analysis = content ? parseModelJson(content) : { title: "Complete this step", description: "Follow the action shown in the screenshot.", highlights: [] };
       
       res.json(analysis);
     } catch (error) {
@@ -1643,7 +1817,7 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
       });
 
       const content = completion.content[0].type === 'text' ? completion.content[0].text : null;
-      const improvements = content ? JSON.parse(content) : { improvedTitle: guide.title, steps: [], suggestions: [] };
+      const improvements = content ? parseModelJson(content) : { improvedTitle: guide.title, steps: [], suggestions: [] };
       
       res.json(improvements);
     } catch (error) {
@@ -2222,7 +2396,11 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
     
     try {
       const guideId = Number(req.params.id);
-      
+
+      if (!await canAccessGuide((req.user as any).claims.sub, guideId)) {
+        return res.status(403).json({ message: "Access denied" });
+      }
+
       const { captureService } = await import("./services/captureService");
       const session = await captureService.getActiveSession(guideId);
       
@@ -3776,6 +3954,13 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
       const access = await checkWorkspaceAccess(user.claims.sub, guide.workspaceId, ['owner', 'admin', 'editor']);
       if (!access.allowed) return res.status(403).json({ message: 'Must be editor or above to assign steps' });
 
+      // The assignee must belong to the same workspace — otherwise this sends
+      // notifications (with guide titles) to arbitrary users across tenants.
+      const assigneeAccess = await checkWorkspaceAccess(String(assigneeId), guide.workspaceId);
+      if (!assigneeAccess.allowed) {
+        return res.status(400).json({ message: 'Assignee is not a member of this workspace' });
+      }
+
       const assignment = await storage.createStepAssignment({
         stepId,
         flowId: guide.id,
@@ -4285,6 +4470,22 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
   });
 
   // === INTEGRATIONS ===
+
+  // Sub-resource ownership: the URL's workspaceId proves the CALLER's
+  // membership, but the :id resource must also BELONG to that workspace —
+  // otherwise any workspace owner can read/alter another tenant's resources.
+  async function integrationInWorkspace(id: number, workspaceId: number) {
+    const r = await integrationsService.getIntegration(id);
+    return r && r.workspaceId === workspaceId ? r : null;
+  }
+  async function webhookInWorkspace(id: number, workspaceId: number) {
+    const r = await integrationsService.getWebhook(id);
+    return r && r.workspaceId === workspaceId ? r : null;
+  }
+  async function automationInWorkspace(id: number, workspaceId: number) {
+    const r = await integrationsService.getAutomation(id);
+    return r && r.workspaceId === workspaceId ? r : null;
+  }
   
   app.get('/api/workspaces/:workspaceId/integrations', async (req, res) => {
     if (!req.isAuthenticated()) return res.status(401).json({ message: "Unauthorized" });
@@ -4298,7 +4499,11 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
       }
 
       const integrationsList = await integrationsService.getIntegrationsByWorkspace(workspaceId);
-      res.json({ data: integrationsList });
+      // Credentials (API keys, tokens) are write-only: never echo them back
+      res.json({ data: integrationsList.map(({ credentials, ...rest }) => ({
+        ...rest,
+        hasCredentials: !!credentials && Object.keys(credentials as object).length > 0,
+      })) });
     } catch (error) {
       res.status(500).json({ message: 'Failed to get integrations' });
     }
@@ -4338,6 +4543,9 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
         return res.status(403).json({ message: 'Admin access required' });
       }
 
+      if (!await integrationInWorkspace(integrationId, workspaceId)) {
+        return res.status(404).json({ message: 'Integration not found' });
+      }
       const integration = await integrationsService.updateIntegration(integrationId, req.body);
       res.json(integration);
     } catch (error) {
@@ -4357,6 +4565,9 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
         return res.status(403).json({ message: 'Admin access required' });
       }
 
+      if (!await integrationInWorkspace(integrationId, workspaceId)) {
+        return res.status(404).json({ message: 'Integration not found' });
+      }
       await integrationsService.deleteIntegration(integrationId);
       res.status(204).send();
     } catch (error) {
@@ -4405,7 +4616,7 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
         return res.status(403).json({ message: 'Admin access required' });
       }
 
-      const integration = await integrationsService.getIntegration(integrationId);
+      const integration = await integrationInWorkspace(integrationId, workspaceId);
       if (!integration) {
         return res.status(404).json({ message: 'Integration not found' });
       }
@@ -4448,13 +4659,16 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
         return res.status(400).json({ message: 'Guide ID is required' });
       }
 
-      const integration = await integrationsService.getIntegration(integrationId);
+      const integration = await integrationInWorkspace(integrationId, workspaceId);
       if (!integration || integration.status !== 'active') {
         return res.status(400).json({ message: 'Integration not found or inactive' });
       }
 
-      const guide = await storage.getGuide(guideId);
-      if (!guide) {
+      const guide = await storage.getGuide(Number(guideId));
+      // The guide must live in THIS workspace — without this check, any member
+      // of any workspace could point their own integration at another tenant's
+      // guideId and exfiltrate its contents to a webhook they control.
+      if (!guide || guide.workspaceId !== workspaceId) {
         return res.status(404).json({ message: 'Guide not found' });
       }
 
@@ -4578,6 +4792,9 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
         return res.status(403).json({ message: 'Admin access required' });
       }
 
+      if (!await webhookInWorkspace(webhookId, workspaceId)) {
+        return res.status(404).json({ message: 'Webhook not found' });
+      }
       const webhook = await integrationsService.updateWebhook(webhookId, req.body);
       res.json(webhook);
     } catch (error) {
@@ -4597,6 +4814,9 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
         return res.status(403).json({ message: 'Admin access required' });
       }
 
+      if (!await webhookInWorkspace(webhookId, workspaceId)) {
+        return res.status(404).json({ message: 'Webhook not found' });
+      }
       await integrationsService.deleteWebhook(webhookId);
       res.status(204).send();
     } catch (error) {
@@ -4614,6 +4834,9 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
       const access = await checkWorkspaceAccess(user.claims.sub, workspaceId);
       if (!access.allowed) return res.status(403).json({ message: 'Not a workspace member' });
 
+      if (!await webhookInWorkspace(webhookId, workspaceId)) {
+        return res.status(404).json({ message: 'Webhook not found' });
+      }
       const logs = await integrationsService.getWebhookLogs(webhookId);
       res.json({ data: logs });
     } catch (error) {
@@ -4675,6 +4898,9 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
         return res.status(403).json({ message: 'Admin access required' });
       }
 
+      if (!await automationInWorkspace(automationId, workspaceId)) {
+        return res.status(404).json({ message: 'Automation not found' });
+      }
       const automation = await integrationsService.updateAutomation(automationId, req.body);
       res.json(automation);
     } catch (error) {
@@ -4694,6 +4920,9 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
         return res.status(403).json({ message: 'Admin access required' });
       }
 
+      if (!await automationInWorkspace(automationId, workspaceId)) {
+        return res.status(404).json({ message: 'Automation not found' });
+      }
       await integrationsService.deleteAutomation(automationId);
       res.status(204).send();
     } catch (error) {
@@ -4711,6 +4940,9 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
       const access = await checkWorkspaceAccess(user.claims.sub, workspaceId);
       if (!access.allowed) return res.status(403).json({ message: 'Not a workspace member' });
 
+      if (!await automationInWorkspace(automationId, workspaceId)) {
+        return res.status(404).json({ message: 'Automation not found' });
+      }
       const logs = await integrationsService.getAutomationLogs(automationId);
       res.json({ data: logs });
     } catch (error) {
@@ -4863,7 +5095,10 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
             actionType: stepData.actionType || 'click',
             selector: stepData.selector || null,
             url: stepData.url || stepData.pageUrl || null,
-            imageUrl: stepData.imageUrl || null
+            imageUrl: stepData.imageUrl || null,
+            // Restoring without metadata silently DROPPED redactedImageUrl —
+            // a previously-redacted guide would publicly serve the original.
+            metadata: stepData.metadata ?? null,
           });
         }
       }
@@ -5132,6 +5367,31 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
     }
   });
 
+  // Author/admin article listing — MUST be registered before /:slug, or
+  // Express matches "manage" as a slug and this route is unreachable.
+  app.get('/api/kb/articles/manage', async (req, res) => {
+    if (!req.isAuthenticated()) return res.status(401).json({ message: "Unauthorized" });
+    const user = req.user as any;
+    const dbUser = await storage.getUser(user.claims.sub);
+    if (!dbUser) return res.status(401).json({ message: "User not found" });
+
+    try {
+      // Get all articles - if admin, return all, otherwise only user's articles
+      const allArticles = await storage.getAllKbArticles();
+
+      if (dbUser.role === 'admin') {
+        res.json(allArticles);
+      } else {
+        // Filter to only return articles authored by this user
+        const userArticles = allArticles.filter(a => a.authorId === dbUser.id);
+        res.json(userArticles);
+      }
+    } catch (error) {
+      console.error('Error fetching KB articles:', error);
+      res.status(500).json({ message: 'Failed to fetch articles' });
+    }
+  });
+
   // Get article by slug (public)
   app.get('/api/kb/articles/:slug', async (req, res) => {
     try {
@@ -5175,28 +5435,7 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
   // === KNOWLEDGE BASE - AUTHENTICATED USER ROUTES ===
 
   // Get all articles for current user (for KB manager)
-  app.get('/api/kb/articles/manage', async (req, res) => {
-    if (!req.isAuthenticated()) return res.status(401).json({ message: "Unauthorized" });
-    const user = req.user as any;
-    const dbUser = await storage.getUser(user.claims.sub);
-    if (!dbUser) return res.status(401).json({ message: "User not found" });
-
-    try {
-      // Get all articles - if admin, return all, otherwise only user's articles
-      const allArticles = await storage.getAllKbArticles();
-      
-      if (dbUser.role === 'admin') {
-        res.json(allArticles);
-      } else {
-        // Filter to only return articles authored by this user
-        const userArticles = allArticles.filter(a => a.authorId === dbUser.id);
-        res.json(userArticles);
-      }
-    } catch (error) {
-      console.error('Error fetching KB articles:', error);
-      res.status(500).json({ message: 'Failed to fetch articles' });
-    }
-  });
+  // (the /api/kb/articles/manage route is registered ABOVE /:slug — see there)
 
   // Create KB article
   app.post('/api/kb/articles', async (req, res) => {
@@ -5217,13 +5456,18 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
         .replace(/^-|-$/g, '')
         + '-' + Date.now().toString(36);
 
+      // Publishing puts content on the PUBLIC help center under our domain —
+      // any registered user may draft, only admins may publish.
+      const requestedStatus = status || 'draft';
+      const effectiveStatus = dbUser.role === 'admin' ? requestedStatus : 'draft';
+
       const article = await storage.createKbArticle({
         categoryId: categoryId || null,
         title,
         slug,
         excerpt: excerpt || null,
         content: content || '',
-        status: status || 'draft',
+        status: effectiveStatus,
         tags: tags || [],
         authorId: dbUser.id,
         readingTimeMinutes: Math.max(1, Math.ceil((content?.split(' ')?.length || 0) / 200)),
@@ -5263,7 +5507,14 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
         updates.readingTimeMinutes = Math.max(1, Math.ceil((req.body.content.split(' ')?.length || 0) / 200));
       }
       if (req.body.categoryId !== undefined) updates.categoryId = req.body.categoryId;
-      if (req.body.status !== undefined) updates.status = req.body.status;
+      if (req.body.status !== undefined) {
+        // Only admins may change publish state (public help center content)
+        if (dbUser.role === 'admin') {
+          updates.status = req.body.status;
+        } else if (req.body.status === 'draft') {
+          updates.status = 'draft'; // authors may always unpublish their own
+        }
+      }
       if (req.body.tags !== undefined) updates.tags = req.body.tags;
 
       const updated = await storage.updateKbArticle(articleId, updates);
@@ -5307,6 +5558,8 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
     const user = req.user as any;
     const dbUser = await storage.getUser(user.claims.sub);
     if (!dbUser) return res.status(401).json({ message: "User not found" });
+    // Categories are global Help Center structure — admin only
+    if (dbUser.role !== 'admin') return res.status(403).json({ message: "Admin access required" });
 
     try {
       const { name, description } = req.body;
@@ -5343,6 +5596,8 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
     const user = req.user as any;
     const dbUser = await storage.getUser(user.claims.sub);
     if (!dbUser) return res.status(401).json({ message: "User not found" });
+    // Categories are global Help Center structure — admin only
+    if (dbUser.role !== 'admin') return res.status(403).json({ message: "Admin access required" });
 
     try {
       const categoryId = parseInt(req.params.id);
@@ -5642,18 +5897,18 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
       // Generate professional HTML content from guide steps
       let content = '';
       if (guide.description) {
-        content += `<p class="lead">${guide.description}</p>\n\n`;
+        content += `<p class="lead">${escapeHtml(guide.description)}</p>\n\n`;
       }
       
       stepsData.forEach((step, index) => {
         content += `<div class="step-container">\n`;
-        content += `<h2><span class="step-number">${index + 1}</span>${step.title || 'Step ' + (index + 1)}</h2>\n`;
+        content += `<h2><span class="step-number">${index + 1}</span>${escapeHtml(step.title || 'Step ' + (index + 1))}</h2>\n`;
         if (step.description) {
-          content += `<p>${step.description}</p>\n`;
+          content += `<p>${escapeHtml(step.description)}</p>\n`;
         }
         if (step.imageUrl) {
           content += `<figure class="step-image">\n`;
-          content += `<img src="${publicStepImage(step)}" alt="${step.title || 'Step ' + (index + 1)}" />\n`;
+          content += `<img src="${publicStepImage(step)}" alt="${escapeHtml(step.title || 'Step ' + (index + 1))}" />\n`;
           content += `</figure>\n`;
         }
         content += `</div>\n\n`;
@@ -5709,19 +5964,19 @@ Return ONLY valid JSON with no extra text: { "improvedTitle": "...", "steps": [{
       const stepsData = await storage.getStepsByGuide(guideId);
       
       // Generate content from guide steps
-      let content = `<h1>${guide.title}</h1>\n`;
+      let content = `<h1>${escapeHtml(guide.title)}</h1>\n`;
       if (guide.description) {
-        content += `<p>${guide.description}</p>\n`;
+        content += `<p>${escapeHtml(guide.description)}</p>\n`;
       }
       content += '\n';
       
       stepsData.forEach((step, index) => {
-        content += `<h2>Step ${index + 1}: ${step.title || 'Untitled Step'}</h2>\n`;
+        content += `<h2>Step ${index + 1}: ${escapeHtml(step.title || 'Untitled Step')}</h2>\n`;
         if (step.description) {
-          content += `<p>${step.description}</p>\n`;
+          content += `<p>${escapeHtml(step.description)}</p>\n`;
         }
         if (step.imageUrl) {
-          content += `<img src="${publicStepImage(step)}" alt="${step.title || 'Step image'}" />\n`;
+          content += `<img src="${publicStepImage(step)}" alt="${escapeHtml(step.title || 'Step image')}" />\n`;
         }
         content += '\n';
       });

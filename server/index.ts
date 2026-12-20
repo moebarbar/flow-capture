@@ -28,13 +28,31 @@ const ALLOWED_WEB_ORIGINS = new Set<string>(
   ].filter(Boolean) as string[]
 );
 
+// Which extensions may make credentialed calls. A blanket
+// chrome-extension:// allowance (with Allow-Credentials + SameSite=None
+// cookies) lets ANY extension the user installed act as their session. Set
+// CHROME_EXTENSION_IDS (comma-separated) in production to pin ours; unset, we
+// fall back to allowing all extensions (needed for unpacked dev installs,
+// whose IDs differ per machine).
+const PINNED_EXTENSION_IDS = new Set(
+  (process.env.CHROME_EXTENSION_IDS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+);
+function isAllowedExtensionOrigin(origin: string): boolean {
+  if (!origin.startsWith("chrome-extension://")) return false;
+  if (PINNED_EXTENSION_IDS.size === 0) return true; // dev fallback
+  return PINNED_EXTENSION_IDS.has(origin.slice("chrome-extension://".length));
+}
+
 // CORS middleware for Chrome extension support
 app.use((req, res, next) => {
   const origin = req.headers.origin;
 
   const isAllowed =
     origin &&
-    (origin.startsWith("chrome-extension://") ||
+    (isAllowedExtensionOrigin(origin) ||
       ALLOWED_WEB_ORIGINS.has(origin));
 
   if (isAllowed) {
@@ -86,8 +104,8 @@ app.use("/api", (req, res, next) => {
   }
   if (!requestOrigin) return next();
 
-  // Always allow chrome-extension origins
-  if (requestOrigin.startsWith("chrome-extension://")) return next();
+  // Allow only OUR extension's origin (or any, in the unpinned dev fallback)
+  if (isAllowedExtensionOrigin(requestOrigin)) return next();
 
   // Allow if in the explicit allowlist
   if (ALLOWED_WEB_ORIGINS.has(requestOrigin)) return next();
@@ -203,10 +221,15 @@ app.use((req, res, next) => {
 
   app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
     const status = err.status || err.statusCode || 500;
-    const message = err.message || "Internal Server Error";
-
+    // Raw driver/DB messages leak schema and internals — log them, return a
+    // generic message for unexpected (5xx) errors.
+    console.error("Unhandled route error:", err);
+    const message = status < 500 ? (err.message || "Request failed") : "Internal Server Error";
     res.status(status).json({ message });
-    throw err;
+  });
+
+  process.on("unhandledRejection", (reason) => {
+    console.error("Unhandled promise rejection:", reason);
   });
 
   if (process.env.NODE_ENV === "production") {

@@ -172,6 +172,12 @@ export default function SharedGuidePage() {
   useEffect(() => {
     if (mode !== "walk" || !guideContent) return;
     const onKey = (e: KeyboardEvent) => {
+      // Ignore arrows aimed at a control (language Select, inputs) or carrying
+      // modifiers (Alt+Left = browser back gesture)
+      if (e.altKey || e.metaKey || e.ctrlKey || e.defaultPrevented) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" ||
+                t.isContentEditable || t.closest('[role="listbox"], [role="combobox"]'))) return;
       if (e.key === "ArrowRight") setCurrentStep(s => Math.min(sortedSteps.length - 1, s + 1));
       if (e.key === "ArrowLeft") setCurrentStep(s => Math.max(0, s - 1));
     };
@@ -180,9 +186,17 @@ export default function SharedGuidePage() {
   }, [mode, guideContent, sortedSteps.length]);
 
   const handleLocaleChange = (locale: string) => {
+    const previous = selectedLocale;
     setSelectedLocale(locale);
     if (guideContent) {
-      verifyMutation.mutate({ password: verifiedPassword, locale });
+      verifyMutation.mutate(
+        { password: verifiedPassword, locale },
+        {
+          // A failed translation fetch would otherwise leave the Select on the
+          // new language while the content silently stays in the old one
+          onError: () => setSelectedLocale(previous),
+        }
+      );
     }
   };
 
@@ -339,7 +353,7 @@ export default function SharedGuidePage() {
           </div>
           <div className="flex items-center gap-3 shrink-0">
             {hasTranslations && (
-              <Select value={selectedLocale} onValueChange={handleLocaleChange}>
+              <Select value={selectedLocale} onValueChange={handleLocaleChange} disabled={verifyMutation.isPending}>
                 <SelectTrigger className="w-36" data-testid="select-language">
                   <Globe className="h-4 w-4 mr-2" />
                   <SelectValue />

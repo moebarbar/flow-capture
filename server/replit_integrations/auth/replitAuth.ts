@@ -92,7 +92,14 @@ export async function setupAuth(app: Express) {
   // Redirect legacy Replit OAuth routes to the auth page
   app.get("/api/login", (_req, res) => res.redirect("/auth"));
   app.get("/api/callback", (_req, res) => res.redirect("/auth"));
-  app.get("/api/logout", (req, res) => {
+  app.get("/api/logout", async (req, res) => {
+    // Logout also revokes extension bearer tokens (token_version bump)
+    const userId = (req.user as any)?.claims?.sub;
+    if (userId) {
+      try { await authStorage.incrementTokenVersion(userId); } catch (e) {
+        console.error("Logout token revocation failed:", e);
+      }
+    }
     req.logout(() => res.redirect("/auth"));
   });
 }

@@ -539,6 +539,25 @@ export default function GuideEditor() {
     toast({ title: "Downloading Markdown..." });
   };
 
+  const handleCopyRichText = async () => {
+    try {
+      const res = await fetch(`/api/guides/${guideId}/export/html`);
+      if (!res.ok) throw new Error("Export failed");
+      const html = await res.text();
+      // text/html so Docs/Notion/Word paste formatted steps with images
+      await navigator.clipboard.write([
+        new ClipboardItem({
+          "text/html": new Blob([html], { type: "text/html" }),
+          "text/plain": new Blob([guide?.title || "Guide"], { type: "text/plain" }),
+        }),
+      ]);
+      toast({ title: "Copied — paste into Docs, Notion, or email" });
+    } catch (error) {
+      console.error("Copy rich text error:", error);
+      toast({ title: "Copy failed", variant: "destructive" });
+    }
+  };
+
   const handleDownloadPdf = async () => {
     if (!guide || !steps) return;
     toast({ title: "Generating PDF..." });
@@ -1926,6 +1945,16 @@ export default function GuideEditor() {
                 >
                   <FileText className="h-4 w-4 mr-2" />
                   Markdown
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleCopyRichText}
+                  className="justify-start"
+                  data-testid="button-copy-richtext"
+                >
+                  <Copy className="h-4 w-4 mr-2" />
+                  Copy rich text
                 </Button>
               </div>
 
